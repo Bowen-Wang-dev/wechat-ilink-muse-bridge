@@ -34,7 +34,7 @@ set -uo pipefail
 umask 077
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
-BRIDGE=${ILINK_BRIDGE_DIR:-$HOME/workspace/wechat-bridge}
+BRIDGE=${ILINK_DATA_DIR:-${ILINK_BRIDGE_DIR:-$HOME/wechat-ilink-data}}
 SERVICE=${ILINK_DAEMON_SERVICE:-ilink-daemon}
 UNIT=${ILINK_DAEMON_UNIT_PATH:-/etc/systemd/system/ilink-daemon.service}
 SRC=${ILINK_DAEMON_UNIT_SRC:-$BRIDGE/ilink-daemon.service}

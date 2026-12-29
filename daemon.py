@@ -38,7 +38,7 @@ examples/muse-hook/ instead.
 
 Usage:
   python3 ilink.py qrcode && python3 ilink.py login <qrcode>   # once
-  python3 ilink.py bind          # once: 10-min window, first sender = owner
+  python3 ilink.py bind          # send the one-time code, then confirm the Owner locally
   python3 daemon.py              # log incoming bursts, reply nothing
   python3 daemon.py --echo       # reply once per burst (demo handler)
   python3 daemon.py --llm        # reply with an LLM (example handler)
@@ -371,7 +371,7 @@ def handle_burst(msgs, echo=False, llm=False):
                 send_args += ["--key", str(first_id)]
             r = subprocess.run(
                 send_args, input=reply, text=True, timeout=120,
-                capture_output=True,
+                capture_output=True, env={**os.environ, "ILINK_ENABLE_LEGACY_SEND": "1"},
             )
             if r.returncode != 0:
                 detail = ((r.stdout or "") + (r.stderr or "")).strip()[:200]

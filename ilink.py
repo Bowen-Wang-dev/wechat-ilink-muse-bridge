@@ -5,7 +5,7 @@ Usage:
   ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
   ilink.py bind [seconds]      # print a short-lived challenge, then wait for a candidate
-  ilink.py bind-confirm <claim> # operator confirms a pending pairing
+  ilink.py bind-confirm <owner> <claim> # operator confirms the identified candidate
   ilink.py revoke-owner <id>   # operator revokes the recipient
   ilink.py claim               # claim an authorized pending batch
   ilink.py reply <claim> - --key <id>  # reply without a context token in argv
@@ -693,156 +693,116 @@ def _fetch_media_lock(path):
         os.close(fd)
 
 
+def _media_pending(entry):
+    return isinstance(entry, dict) and entry.get("media_status") in ("pending", "retry_wait")
+
+
 def _fetch_media_file(path, heartbeat=None, should_stop=None):
-    """Locking wrapper around _fetch_media_file_locked (M-33): the
-    whole batch patch runs under the fetch-media flock."""
-    with _fetch_media_lock(path):
-        return _fetch_media_file_locked(path, heartbeat, should_stop)
-
-
-def _fetch_media_file_locked(path, heartbeat=None, should_stop=None):
-    """Download every still-pending media item in one landed batch
-    file, patching the file in place (atomic replace). Returns
-    (ready, failed, retrying) counts, or "moved" when the batch was claimed
-    (mv pending -> processing) mid-run — the caller re-resolves and
-    retries — or None when the file cannot be read as a batch
-    (corrupt: left untouched, caller reports).
-
-    Each entry goes pending -> ready (media_path set) or retry_wait /
-    failed (media_error set). The raw descriptor is dropped only on
-    success or after MEDIA_FETCH_MAX_ATTEMPTS failed passes — a
-    transient CDN outage used to cost the descriptor on the first
-    failure, leaving no way to retry once the network recovered
-    (review 2026-12-10, round 3). A retry_wait entry keeps its
-    descriptor plus media_attempts and media_next_retry_at, and is
-    only retried once the backoff has elapsed; the worker treats it
-    like failed for the reply (the file is not there yet). The worker
-    only ever sees ready/retry_wait/failed in the normal case: a
-    leftover pending means fetch was killed mid-run (or never ran),
-    never "no media".
-
-    The heartbeat callback is threaded into the download itself (not
-    just between items): a single item can block up to 4 x 60s across
-    retries, which used to let the daemon heartbeat go stale.
-
-    The claim race is closed with an inode+mtime check before the
-    atomic replace: if the file moved or changed under us, the write
-    is aborted. The stat->replace gap is microseconds; in the worst
-    case the replace recreates a pending file the worker already
-    claimed, which the next hook round re-wakes — the send ledger
-    dedupes the reply, so no duplicate message reaches the user.
-    """
+    """Serialize downloads separately from the short queue transactions."""
+    if fcntl is None:
+        raise OSError("media locking is unavailable")
+    lock = os.path.join(os.path.dirname(path), "ilink-media-download.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        st = os.stat(path)
-        with open(path) as f:
-            batch = json.load(f)
-    except (OSError, ValueError) as e:
-        print(f"FETCH_MEDIA_ERROR:cannot read {path}: {e}",
-              file=sys.stderr, flush=True)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return (0, 0, 0)
+        return _fetch_media_batch(path, heartbeat, should_stop)
+    finally:
+        os.close(fd)
+
+
+def _fetch_media_batch(path, heartbeat, should_stop):
+    try:
+        with _fetch_media_lock(path):
+            if not os.path.exists(path):
+                return "moved"
+            batch = _read_queue(path)
+    except ValueError:
+        print(f"FETCH_MEDIA_ERROR:{path} is not a batch", file=sys.stderr)
         return None
-    msgs = batch.get("msgs") if isinstance(batch, dict) else None
-    if not isinstance(msgs, list):
-        print(f"FETCH_MEDIA_ERROR:{path} is not a batch",
-              file=sys.stderr, flush=True)
-        return None
+
     ready = failed = retrying = 0
-    changed = False
-    now = int(time.time())
-    for entry in msgs:
-        if (isinstance(entry, dict) and "owner_epoch" in entry
-                and not _authorized_entries([entry])):
-            continue
-        # Fix4 L-09: check the daemon stop flag before each item —
-        # a SIGTERM must not wait out a multi-item download queue
-        # (one item alone can already block up to 4 x 60s).
+    for index, entry in enumerate(batch["msgs"]):
         if should_stop is not None and should_stop():
             break
-        if not isinstance(entry, dict):
+        if not _media_pending(entry):
             continue
-        mstatus = entry.get("media_status")
-        if mstatus == "pending":
-            due = True
-        elif mstatus == "retry_wait":
-            due = int(entry.get("media_next_retry_at") or 0) <= now
-        else:
+        if "owner_epoch" in entry and not _authorized_entries([entry]):
             continue
-        if not due:
+        now = int(time.time())
+        due = entry.get("media_next_retry_at")
+        if type(due) is int and due > now:
             continue
-        item = entry.get("media_item")
-        t = entry.get("media_type") or 0
-        changed = True
-        err_code = None
+
+        attempts = entry.get("media_attempts")
+        if type(attempts) is not int or attempts < 0:
+            attempts = 0
+        active = dict(entry, media_status="retry_wait", media_attempts=attempts + 1,
+                      media_error="download interrupted",
+                      media_next_retry_at=now + min(MEDIA_FETCH_RETRY_MAX_SECS,
+                                                    MEDIA_FETCH_RETRY_BASE_SECS * (attempts + 1)))
+        if attempts >= MEDIA_FETCH_MAX_ATTEMPTS:
+            # A killed process can leave a reserved final attempt on disk.
+            terminal = dict(entry, media_status="failed")
+            terminal.pop("media_item", None)
+            terminal.pop("media_next_retry_at", None)
+            if not _patch_media_entry(path, batch, index, entry, terminal):
+                return "moved"
+            failed += 1
+            continue
+        if not _patch_media_entry(path, batch, index, entry, active):
+            return "moved"
+
+        downloaded = None
+        error = None
         try:
-            res = (download_media_item(item, t, on_progress=heartbeat)
-                   if isinstance(item, dict) else None)
-            # download_media_item returns (path, error_code); accept
-            # a bare path/None too, so older mocks and direct callers
-            # keep working (M-32).
-            if isinstance(res, tuple):
-                p, err_code = res
-            else:
-                p, err_code = res, None
-        except Exception as e:
-            p = None
-            err_code = str(e)[:100]
-        if p:
-            entry["media_path"] = p
-            entry["media_status"] = "ready"
-            entry.pop("media_item", None)
-            entry.pop("media_attempts", None)
-            entry.pop("media_next_retry_at", None)
-            ready += 1
-            mid = entry.get("message_id")
-            if mid is not None:
-                _quote_cache_set_media_path(str(mid), p)
+            item = entry.get("media_item")
+            if isinstance(item, dict):
+                result = download_media_item(item, entry.get("media_type") or 0, on_progress=heartbeat)
+                if isinstance(result, tuple):
+                    downloaded, error = result
+                else:
+                    downloaded = result
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:100]
+
+        updated = dict(active)
+        if downloaded:
+            updated.update(media_path=downloaded, media_status="ready")
+            for field in ("media_item", "media_error", "media_attempts", "media_next_retry_at"):
+                updated.pop(field, None)
         else:
-            attempts = int(entry.get("media_attempts") or 0) + 1
-            entry["media_attempts"] = attempts
-            # M-32: overwrite every time (not setdefault) with the
-            # specific diagnosis from this pass, so a stale generic
-            # "download failed" never masks a later, more precise
-            # error (no_aes_key / bad_aes_key / too_large /
-            # incomplete / ...). An exception's text is already in
-            # err_code; a bare-None return falls back to the generic.
-            entry["media_error"] = err_code or "download failed"
-            if attempts >= MEDIA_FETCH_MAX_ATTEMPTS:
-                # Terminal: the descriptor is dropped only now — the
-                # CDN had 5 passes x 4 internal tries to recover.
-                entry.pop("media_item", None)
-                entry.pop("media_next_retry_at", None)
-                entry["media_status"] = "failed"
-                failed += 1
-            else:
-                # Keep the descriptor: the network may recover, and a
-                # later fetch-media pass retries this entry once the
-                # backoff has elapsed. Retries are counted in fetch
-                # passes, not individual CDN tries: 5 passes x up to
-                # 4 tries each (L-18). The backoff clock is wall
-                # clock (time.time): a large jump shifts the retry,
-                # accepted risk, see AGENTS.md.
-                entry["media_status"] = "retry_wait"
-                entry["media_next_retry_at"] = now + min(
-                    MEDIA_FETCH_RETRY_MAX_SECS,
-                    MEDIA_FETCH_RETRY_BASE_SECS * attempts)
-                retrying += 1
-        if heartbeat is not None:
-            try:
-                heartbeat()
-            except Exception:
-                pass
-    if not changed:
-        return (0, 0, 0)
-    try:
-        st2 = os.stat(path)
-    except OSError:
-        return "moved"
-    if (st2.st_ino, st2.st_mtime_ns) != (st.st_ino, st.st_mtime_ns):
-        return "moved"
-    # Durable write via _atomic_write (flush + fsync + dir fsync):
-    # this is the landed batch — a power loss must not lose it while
-    # the cursor was already committed (review 2026-12-10, round 3).
-    _atomic_write(path, lambda f: json.dump(batch, f, ensure_ascii=False))
+            updated["media_error"] = error or "download failed"
+            if attempts + 1 >= MEDIA_FETCH_MAX_ATTEMPTS:
+                updated["media_status"] = "failed"
+                updated.pop("media_item", None)
+                updated.pop("media_next_retry_at", None)
+        if not _patch_media_entry(path, batch, index, active, updated):
+            return "moved"
+        if downloaded:
+            ready += 1
+            if entry.get("message_id") is not None:
+                _quote_cache_set_media_path(str(entry["message_id"]), downloaded)
+        elif updated["media_status"] == "failed":
+            failed += 1
+        else:
+            retrying += 1
+        _beat(heartbeat)
     return (ready, failed, retrying)
+
+
+def _patch_media_entry(path, snapshot, index, expected, updated):
+    with _fetch_media_lock(path):
+        batch = _read_queue(path)
+        entries = batch["msgs"]
+        if (batch.get("claim") != snapshot.get("claim") or index >= len(entries)
+                or entries[index] != expected):
+            return False
+        entries[index] = updated
+        _atomic_write(path, lambda f: json.dump(batch, f, ensure_ascii=False), durable=True)
+        return True
 
 
 def cmd_fetch_media(argv=None):
@@ -853,23 +813,35 @@ def cmd_fetch_media(argv=None):
     exit 1 when the batch file is unreadable/corrupt. Retries once
     when the batch was claimed (moved) mid-run."""
     args = list(argv[2:] if argv is not None else sys.argv[2:])
+    require_ready = args == ["--pending-ready"]
     state_dir = _daemon_state_dir()
-    explicit = args[0] if args else None
-    for _attempt in range(2):
-        path = explicit or _resolve_fetch_batch(state_dir)
-        if path is None:
-            return 0  # no batch: nothing to fetch
-        result = _fetch_media_file(path)
-        if result is None:
-            return 1
-        if result != "moved":
+    if len(args) > 1:
+        return 2
+    explicit = (os.path.join(state_dir, "ilink-pending.json") if require_ready
+                else args[0] if args else None)
+    try:
+        for _attempt in range(2):
+            path = explicit or _resolve_fetch_batch(state_dir)
+            if path is None:
+                return 0
+            result = _fetch_media_file(path)
+            if result is None:
+                return 1
+            if result == "moved":
+                continue
             ready, failed, retrying = result
             if ready or failed or retrying:
-                print(f"FETCH_MEDIA:ok ready={ready} failed={failed} "
-                      f"retrying={retrying} file={path}")
+                print(f"FETCH_MEDIA:ok ready={ready} failed={failed} retrying={retrying} file={path}")
+            if require_ready:
+                with _fetch_media_lock(path):
+                    entries = _authorized_entries(_read_queue(path)["msgs"])
+                    if any(_media_pending(entry) for entry in entries):
+                        return 3
             return 0
-        explicit = None  # moved: re-resolve (pending -> processing)
-    return 0
+        return 1 if require_ready else 0
+    except (OSError, ValueError, OwnerConfigError) as error:
+        print(f"FETCH_MEDIA_ERROR:{type(error).__name__}", file=sys.stderr)
+        return 1
 
 
 MEDIA_PRUNE_MAX_AGE_DAYS = 30  # align with QUOTE_CACHE_TTL: a quoted
@@ -1352,6 +1324,18 @@ def cmd_subscribe(owner_id):
     if owner_id not in subscribed:
         subscribed.append(owner_id)
     state["subscribed"] = subscribed
+    try:
+        epoch = _load_owner_config()["epochs"].get(owner_id, 0)
+    except OwnerConfigError:
+        print("SUBSCRIBE_FAILED:owner_config")
+        return 1
+    epochs = state.setdefault("epochs", {})
+    if not isinstance(epochs, dict):
+        print("SUBSCRIBE_FAILED:invalid_epochs")
+        return 1
+    if epochs.get(owner_id, 0) != epoch:
+        state.get("notified", {}).pop(owner_id, None)
+    epochs[owner_id] = epoch
     if not _save_version_notify(state):
         print("SUBSCRIBE_FAILED:save")
         return 1
@@ -1483,7 +1467,15 @@ def _do_version_notify(tag, rel):
     if not subscribed:
         print("NO_SUBSCRIBERS")
         return 0  # nobody to notify: quiet success, not a cron failure
-    pending = [o for o in subscribed if notified.get(o) != tag and _owner_allowed(o)]
+    try:
+        epochs = _load_owner_config()["epochs"]
+    except OwnerConfigError:
+        return 1
+    subscription_epochs = state.get("epochs", {})
+    if not isinstance(subscription_epochs, dict):
+        return 1
+    pending = [o for o in subscribed if notified.get(o) != tag and _owner_allowed(o)
+               and subscription_epochs.get(o, 0) == epochs.get(o, 0)]
     if not pending:
         return 0  # everyone already notified for this tag: quiet success
     contacts = load_contacts()
@@ -3035,7 +3027,7 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
         _release_bind_lock(lock)
 
 
-def cmd_confirm_bind(claim_id):
+def cmd_confirm_bind(owner_id, claim_id):
     """Commit the operator-approved candidate from a trusted local session."""
     lock = _acquire_bind_lock()
     if lock is None:
@@ -3048,7 +3040,7 @@ def cmd_confirm_bind(claim_id):
         session = load_session()
         owner = state.get("owner_id")
         if (config["owner_ids"] or not _current_pairing(state, session)
-                or state.get("claim_id") != claim_id or not isinstance(owner, str)
+                or state.get("claim_id") != claim_id or owner != owner_id or not isinstance(owner, str)
                 or not owner):
             print("BIND_CONFIRM_DENIED")
             return 1
@@ -3056,6 +3048,9 @@ def cmd_confirm_bind(claim_id):
         if driver_lock is None:
             print("BIND_DRIVER_RUNNING")
             return 5
+        if not _current_pairing(state, load_session()):
+            print("BIND_CONFIRM_DENIED")
+            return 1
         # Record the pairing message as seen even if bind stopped before
         # committing. Never write an old pairing cursor over a newer cursor.
         commit = state.get("commit")
@@ -3069,7 +3064,8 @@ def cmd_confirm_bind(claim_id):
         if state.get("context_token"):
             _contacts_merge({owner: {"context_token": state["context_token"],
                                      "updated_at": int(time.time())}})
-        config["epochs"][owner] = config["epochs"].get(owner, 0) + 1
+        config["epochs"][owner] = (config["epochs"][owner] + 1 if owner in config["epochs"]
+                                   else secrets.randbits(48) + 1)
         config.update(owner_id=owner, owner_ids=[owner])
         _save_json_atomic(_owner_path(), config)
         clear_bind_state()
@@ -3229,6 +3225,8 @@ def _require_current_owner(owner, token):
         target, epoch, claim, task = scope
         config = _load_owner_config()
         if target != owner or config["epochs"].get(owner, 0) != epoch:
+            raise PermissionError("OWNER_NOT_AUTHORIZED")
+        if owner not in config["owner_ids"]:
             raise PermissionError("OWNER_NOT_AUTHORIZED")
         if task and not _push_granted(config, owner, task):
             raise PermissionError("PUSH_NOT_AUTHORIZED")
@@ -3861,7 +3859,8 @@ def _poll_round():
     return ("ok", {"msgs": msgs,
                     "filtered": {"dropped": len(filtered_senders),
                                  "senders": sorted(set(filtered_senders))},
-                    "commit": {"cursor": new_buf, "ids": new_ids}})
+                    "commit": {"cursor": new_buf, "ids": new_ids,
+                               "session": _session_identity(s), "previous_cursor": buf}})
 
 
 def cmd_poll():
@@ -3922,6 +3921,12 @@ def _commit_payload(payload):
     cursor = payload.get("cursor")
     if cursor is not None and not isinstance(cursor, str):
         return False, "COMMIT_ERROR:cursor must be a string"
+    if "session" in payload or "previous_cursor" in payload:
+        session = load_session()
+        if not payload.get("session") or payload["session"] != _session_identity(session):
+            return False, "COMMIT_ERROR:session_changed"
+        if session.get("cursor", "") not in (payload.get("previous_cursor"), cursor):
+            return False, "COMMIT_ERROR:cursor_changed"
     if not mark_seen(ids):
         return False, "COMMIT_ERROR:seen not persisted"
     if cursor and _json_file_readable(SESSION_FILE):
@@ -4540,7 +4545,7 @@ def _send_with_network_retry(thunk, direction, to_user_id, client_id):
             raise
 
 
-def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
+def _resolve_send_intent(key, to=None, kind=None, text_hash=None, media_hash=None):
     """Return (client_id, already_sent). Holds the ledger lock only
     for this short read-modify-write (round 4, M-07).
 
@@ -4587,21 +4592,26 @@ def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
             stored_to = ent.get("to")
             stored_kind = ent.get("kind")
             stored_hash = ent.get("text_hash")
+            stored_media = ent.get("media_hash")
             if ((stored_to is not None and to is not None
                  and stored_to != to)
                     or (stored_kind is not None and kind is not None
                         and stored_kind != kind)
                     or (stored_hash is not None and text_hash is not None
-                        and stored_hash != text_hash)):
+                        and stored_hash != text_hash)
+                    or (stored_media is not None and media_hash is not None
+                        and stored_media != media_hash)):
                 _audit_send("ledger", to or stored_to or "", None,
                             "key_binding_mismatch",
                             error=f"key_reused_with_different_binding")
                 raise SendKeyBindingMismatch(
-                    f"key already bound to a different recipient/kind/text")
+                    "key already bound to different recipient, type, or content")
             if _ledger_entry_is_sent(ent):
                 if _ledger_entry_is_fresh(ent):
                     return ent.get("client_id"), True
-                # Expired sent: fall through to a fresh client_id.
+                # Expired confirmed entries follow normal key retention.
+            elif media_hash is not None and stored_media is None:
+                raise SendKeyBindingMismatch("unconfirmed legacy media has no digest; reconcile before resending")
             elif _ledger_entry_is_unknown(ent):
                 if _ledger_entry_is_fresh(ent):
                     return ent["client_id"], False
@@ -4642,6 +4652,8 @@ def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
             entry["kind"] = kind
         if text_hash is not None:
             entry["text_hash"] = text_hash
+        if media_hash is not None:
+            entry["media_hash"] = media_hash
         book[key] = entry
         _write_send_ledger(book)
         return client_id, False
@@ -4678,7 +4690,7 @@ def _mark_send_ledger_sent(key, client_id, to=None, kind=None,
         entry = {"client_id": client_id, "at": now,
                  "status": "sent", "result": "ok"}
         if isinstance(ent, dict):
-            for field in ("to", "kind", "text_hash"):
+            for field in ("to", "kind", "text_hash", "media_hash"):
                 if ent.get(field) is not None:
                     entry[field] = ent[field]
         if to is not None and "to" not in entry:
@@ -5396,6 +5408,8 @@ def _read_queue(path):
             contents = stream.read(MAX_QUEUE_CHARS + 1)
     except FileNotFoundError:
         return {"msgs": []}
+    if not contents:
+        return {"msgs": []}
     if len(contents) > MAX_QUEUE_CHARS:
         raise ValueError("queue too large")
     batch = json.loads(contents)
@@ -5447,8 +5461,8 @@ def _daemon_recycle_stale_processing(state_dir, now=None, min_age=STALE_PROCESSI
                 _daemon_log(state_dir, f"PROCESSING_CORRUPT: quarantined as {quarantine}")
                 return False
             current = _read_queue(pending)
-            merged = _merge_queue_entries(old["msgs"], current["msgs"])
-            _atomic_write(pending, lambda f: json.dump({"msgs": merged}, f, ensure_ascii=False),
+            current["msgs"] = _merge_queue_entries(old["msgs"], current["msgs"])
+            _atomic_write(pending, lambda f: json.dump(current, f, ensure_ascii=False),
                           durable=True)
             os.unlink(proc)
             _fsync_dir(state_dir)
@@ -5461,6 +5475,14 @@ def _daemon_recycle_stale_processing(state_dir, now=None, min_age=STALE_PROCESSI
         return False
 
 
+def _land_queue(pending, batch):
+    with _fetch_media_lock(pending):
+        if _read_queue(pending)["msgs"]:
+            return False
+        _atomic_write(pending, lambda f: json.dump(batch, f, ensure_ascii=False), durable=True)
+        return True
+
+
 def cmd_queue_land():
     """Durably publish the Hook batch before shell submits its cursor."""
     state = _hook_state_dir()
@@ -5470,15 +5492,33 @@ def cmd_queue_land():
         if len(contents) > MAX_QUEUE_CHARS:
             raise ValueError("queue too large")
         batch = json.loads(contents)
-        if not isinstance(batch, dict) or not isinstance(batch.get("msgs"), list):
+        if (not isinstance(batch, dict) or not isinstance(batch.get("msgs"), list)
+                or (batch.get("commit") is not None and not isinstance(batch["commit"], dict))):
             raise ValueError("invalid queue")
-        with _fetch_media_lock(pending):
-            if _read_queue(pending)["msgs"]:
-                return 1
-            _atomic_write(pending, lambda f: json.dump(batch, f, ensure_ascii=False), durable=True)
-        return 0
+        return 0 if _land_queue(pending, batch) else 1
     except (OSError, ValueError):
         print("QUEUE_LAND_FAILED")
+        return 1
+
+
+def _ack_queue_commit(pending, payload):
+    with _fetch_media_lock(pending):
+        batch = _read_queue(pending)
+        if batch.get("commit") is None:
+            return True
+        if payload != batch["commit"]:
+            return False
+        del batch["commit"]
+        _atomic_write(pending, lambda f: json.dump(batch, f, ensure_ascii=False), durable=True)
+    return True
+
+
+def cmd_queue_ack():
+    """Release the exact pending batch whose staged commit succeeded."""
+    try:
+        pending = os.path.join(_hook_state_dir(), "ilink-pending.json")
+        return 0 if _ack_queue_commit(pending, json.load(sys.stdin)) else 1
+    except (OSError, ValueError):
         return 1
 
 
@@ -5491,13 +5531,20 @@ def cmd_claim():
             if os.path.lexists(processing):
                 print("QUEUE_BUSY")
                 return 1
-            entries = _authorized_entries(_read_queue(pending)["msgs"])
+            batch = _read_queue(pending)
+            if batch.get("commit") is not None:
+                print("QUEUE_COMMIT_PENDING")
+                return 3
+            entries = _authorized_entries(batch["msgs"])
             if not entries:
                 if os.path.isfile(pending):
                     os.unlink(pending)
                     _fsync_dir(state)
                 print("QUEUE_EMPTY")
                 return 0
+            if any(_media_pending(entry) for entry in entries):
+                print("QUEUE_MEDIA_PENDING")
+                return 3
             claim = secrets.token_hex(16)
             _save_json_atomic(pending, {"claim": claim, "msgs": entries})
             os.replace(pending, processing)
@@ -5517,6 +5564,8 @@ def _claim_entries(claim, refresh=False, finish=False):
             raise PermissionError("claim is no longer current")
         entries = _authorized_entries(batch["msgs"])
         if finish:
+            if any(_media_pending(entry) for entry in entries):
+                raise BlockingIOError("CLAIM_MEDIA_PENDING")
             os.unlink(path)
             _fsync_dir(os.path.dirname(path))
         elif refresh and entries and len(entries) == len(batch["msgs"]):
@@ -5658,31 +5707,20 @@ def _daemon_load_owner_id():
 
 
 def _daemon_land_batch(state_dir, payload):
-    """Land one poll batch to ilink-pending.json (atomic replace) and
-    light typing for the owner sender — the same two steps the hook
-    does on arrival. The cursor is committed by the caller afterwards
-    (_daemon_commit); a crash between landing and committing re-fetches
-    the batch next round, and the send ledger (keyed by message_id)
-    dedupes the reply, exactly like the hook's crash window.
-
-    Fix4 H-08: before landing, re-check pending — the hook may have
-    recycled a stale processing batch into pending while this round
-    was polling (up to 40s). Landing unconditionally would overwrite
-    the recycled batch; skipping the landing (and the commit) lets
-    the next round re-fetch this batch instead, so nothing is lost.
-    Returns False when the landing was skipped, True when landed."""
+    """Persist messages and the cursor transaction before exposing the batch."""
     msgs = payload["msgs"]
     pending = os.path.join(state_dir, "ilink-pending.json")
-    if _daemon_queue_count(state_dir) > 0:
-        _daemon_log(state_dir,
-                    "LAND_SKIPPED: pending non-empty at land time, "
-                    "batch not landed and cursor not committed")
+    batch = {"msgs": msgs}
+    if payload.get("commit") is not None:
+        batch["commit"] = payload["commit"]
+    try:
+        if not _land_queue(pending, batch):
+            _daemon_log(state_dir, "LAND_SKIPPED: pending non-empty, cursor not committed")
+            return False
+    except (OSError, ValueError) as error:
+        _daemon_log(state_dir, f"LAND_FAILED:{type(error).__name__}: cursor not committed")
         return False
-    _daemon_touch_heartbeat(state_dir)  # fix4 L-10: touch before the
-    # typing round trip below (getconfig + sendtyping can take 60s+),
-    # so a slow typing cannot push the heartbeat past the hook's
-    # 60s stale threshold and trip a spurious daemon_stale alert.
-    _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False), durable=True)
+    _daemon_touch_heartbeat(state_dir)
     _daemon_log(state_dir, f"received {len(msgs)} message(s)")
     owner = _daemon_load_owner_id()
     sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
@@ -5829,16 +5867,21 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
             if _daemon_recycle_stale_processing(state_dir):
                 pending_n = _daemon_queue_count(state_dir)
             if pending_n > 0:
-                # A failed commit from the previous round leaves its
-                # payload staged while the batch sits unclaimed; the
-                # flush only runs once the worker claims it, so the
-                # stuck commit must stay visible as commit_error
-                # instead of being overwritten by "waiting" every
-                # round (review 2026-12-10, round 2).
-                if _daemon_commit_pending_age(state_dir) is not None:
-                    _daemon_write_commit_error(state_dir)
-                else:
+                pending = os.path.join(state_dir, "ilink-pending.json")
+                try:
+                    embedded = _read_queue(pending).get("commit")
+                    if embedded is not None:
+                        committed = (_daemon_commit(state_dir, embedded)
+                                     and _ack_queue_commit(pending, embedded))
+                    else:
+                        committed = _daemon_commit_pending_age(state_dir) is None
+                except (OSError, ValueError) as error:
+                    committed = False
+                    _daemon_log(state_dir, f"QUEUE_COMMIT_FAILED:{type(error).__name__}")
+                if committed:
                     _daemon_write_status(state_dir, "waiting", msgs=pending_n)
+                else:
+                    _daemon_write_commit_error(state_dir)
                 # A batch landed by an earlier round may still carry
                 # pending media (fetch interrupted by a restart):
                 # finish it now instead of leaving the worker a
@@ -5888,10 +5931,15 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                     _daemon_sleep(DAEMON_PENDING_WAIT_SECS)
                     continue
                 committed = _daemon_commit(state_dir, payload["commit"])
-                if msgs:
-                    # Media downloads run after landing + commit, never
-                    # inside the poll round (review 2026-12-10, P1).
-                    _daemon_fetch_media(state_dir)
+                if msgs and committed:
+                    try:
+                        committed = _ack_queue_commit(os.path.join(state_dir, "ilink-pending.json"),
+                                                      payload["commit"])
+                    except (OSError, ValueError) as error:
+                        _daemon_log(state_dir, f"QUEUE_COMMIT_ACK_FAILED:{type(error).__name__}")
+                        committed = False
+                    if committed:
+                        _daemon_fetch_media(state_dir)
                 if committed:
                     _daemon_write_status(state_dir, "ok", msgs=len(msgs))
                 else:
@@ -6157,6 +6205,15 @@ def _read_staged_media(path):
         os.close(root)
 
 
+def _media_send_intent(key, to_user_id, path, data, media_type, playtime_ms):
+    if not key:
+        return f"muse-wechat-{secrets.token_hex(16)}", False
+    # Bind the exact bytes passed to upload, plus the outbound representation.
+    digest = hashlib.sha256(json.dumps([media_type, playtime_ms, os.path.basename(path)]).encode())
+    digest.update(data)
+    return _resolve_send_intent(key, to=to_user_id, kind="media", media_hash=digest.hexdigest())
+
+
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
@@ -6168,34 +6225,6 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     if not token:
         print("NO_TOKEN")
         return 1
-    if key:
-        try:
-            client_id, already_sent = _resolve_send_intent(
-                key, to=to_user_id, kind="media")
-        except LedgerCorrupt as e:
-            # Ledger unusable: fail closed BEFORE any API call.
-            # Falling back to an empty ledger here would forget
-            # recorded successes and let a retry resend under a
-            # fresh client_id the server cannot dedupe against.
-            _audit_send("media", to_user_id, None, "ledger_error",
-                        error=type(e).__name__)
-            _note_ledger_corrupt()
-            print(f"LEDGER_CORRUPT:{e}")
-            return 1
-        except SendKeyBindingMismatch as e:
-            _audit_send("media", to_user_id, None, "refused",
-                        error="key_binding_mismatch")
-            print(f"KEY_BINDING_MISMATCH:{e}")
-            return 1
-        except Exception as e:
-            # Intent not persisted: abort BEFORE any read or API call.
-            _audit_send("media", to_user_id, None, "ledger_error",
-                        error=type(e).__name__)
-            print(f"LEDGER_ERROR:{e}")
-            return 1
-        if already_sent:
-            print("SEND_ALREADY_SENT")
-            return 0
     try:
         data = _read_staged_media(path)
     except _MediaTooLarge:
@@ -6213,6 +6242,24 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
         return 1
     if not key:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
+    try:
+        client_id, already_sent = _media_send_intent(key, to_user_id, path, data, media_type, playtime_ms)
+    except LedgerCorrupt as error:
+        _audit_send("media", to_user_id, None, "ledger_error", error=type(error).__name__)
+        _note_ledger_corrupt()
+        print(f"LEDGER_CORRUPT:{error}")
+        return 1
+    except SendKeyBindingMismatch as error:
+        _audit_send("media", to_user_id, None, "refused", error="key_binding_mismatch")
+        print(f"KEY_BINDING_MISMATCH:{error}")
+        return 1
+    except (OSError, ValueError) as error:
+        _audit_send("media", to_user_id, None, "ledger_error", error=type(error).__name__)
+        print(f"LEDGER_ERROR:{error}")
+        return 1
+    if already_sent:
+        print("SEND_ALREADY_SENT")
+        return 0
     # Upload and send are separate try blocks (round 4, M-11): a
     # network failure on the SEND step retries once with the same
     # client_id and the already-uploaded item — the upload is not
@@ -6284,41 +6331,11 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     if not token:
         print("NO_TOKEN")
         return 1
-    if key:
-        try:
-            client_id, already_sent = _resolve_send_intent(
-                key, to=to_user_id, kind="media")
-        except LedgerCorrupt as e:
-            # Ledger unusable: fail closed BEFORE any API call.
-            # Falling back to an empty ledger here would forget
-            # recorded successes and let a retry resend under a
-            # fresh client_id the server cannot dedupe against.
-            _audit_send("media", to_user_id, None, "ledger_error",
-                        error=type(e).__name__)
-            _note_ledger_corrupt()
-            print(f"LEDGER_CORRUPT:{e}")
-            return 1
-        except SendKeyBindingMismatch as e:
-            _audit_send("media", to_user_id, None, "refused",
-                        error="key_binding_mismatch")
-            print(f"KEY_BINDING_MISMATCH:{e}")
-            return 1
-        except Exception as e:
-            # Intent not persisted: abort BEFORE any read or API call.
-            _audit_send("media", to_user_id, None, "ledger_error",
-                        error=type(e).__name__)
-            print(f"LEDGER_ERROR:{e}")
-            return 1
-        if already_sent:
-            print("SEND_ALREADY_SENT")
-            return 0
     contacts = load_contacts()
     ctx = (contacts.get(to_user_id) or {}).get("context_token")
     if not ctx:
         print("NO_CONTEXT_TOKEN")
         return 1
-    if not key:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
     try:
         data = _read_staged_media(path)
     except _MediaTooLarge:
@@ -6332,6 +6349,24 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
               f"recognised image (JPEG/PNG/GIF/BMP/WebP); send it as "
               f"a file instead")
         return 1
+    try:
+        client_id, already_sent = _media_send_intent(key, to_user_id, path, data, media_type, playtime_ms)
+    except LedgerCorrupt as error:
+        _audit_send("media", to_user_id, None, "ledger_error", error=type(error).__name__)
+        _note_ledger_corrupt()
+        print(f"LEDGER_CORRUPT:{error}")
+        return 1
+    except SendKeyBindingMismatch as error:
+        _audit_send("media", to_user_id, None, "refused", error="key_binding_mismatch")
+        print(f"KEY_BINDING_MISMATCH:{error}")
+        return 1
+    except (OSError, ValueError) as error:
+        _audit_send("media", to_user_id, None, "ledger_error", error=type(error).__name__)
+        print(f"LEDGER_ERROR:{error}")
+        return 1
+    if already_sent:
+        print("SEND_ALREADY_SENT")
+        return 0
     # Upload and send are separate try blocks (round 4, M-11): a
     # network failure on the SEND step retries once with the same
     # client_id and the already-uploaded item — the upload is not
@@ -7680,12 +7715,14 @@ def main(argv):
             if secs is None:
                 return 2
         return cmd_bind(secs)
-    if cmd in ("bind-confirm", "revoke-owner"):
-        if len(argv) != 3 or not argv[2]:
-            return 2
-        return cmd_confirm_bind(argv[2]) if cmd == "bind-confirm" else cmd_revoke_owner(argv[2])
+    if cmd == "bind-confirm":
+        return cmd_confirm_bind(argv[2], argv[3]) if len(argv) == 4 and argv[2] and argv[3] else 2
+    if cmd == "revoke-owner":
+        return cmd_revoke_owner(argv[2]) if len(argv) == 3 and argv[2] else 2
     if cmd == "queue-land":
         return cmd_queue_land()
+    if cmd == "queue-ack":
+        return cmd_queue_ack()
     if cmd == "queue-recover":
         seconds = _int_arg(argv[2], "queue-recover <min_age_seconds>", min_value=0) if len(argv) == 3 else None
         if seconds is None:
@@ -7698,6 +7735,9 @@ def main(argv):
             return 2
         try:
             entries = _claim_entries(argv[2], refresh=cmd == "claim-refresh", finish=cmd == "claim-finish")
+        except BlockingIOError:
+            print("CLAIM_MEDIA_PENDING")
+            return 3
         except (OSError, ValueError, OwnerConfigError):
             return 1
         if entries and cmd == "claim-read":
@@ -7723,6 +7763,9 @@ def main(argv):
         if not args or args == ["--no-send"]:
             return cmd_smoke_test(no_send=True)
         if len(args) == 3 and args[:2] == ["--send", "--to"] and args[2]:
+            if os.environ.get("ILINK_ENABLE_LEGACY_SEND") != "1":
+                print("LEGACY_SEND_DISABLED")
+                return 1
             return cmd_smoke_test(no_send=False, to_user_id=args[2])
         print("usage: smoke-test [--no-send | --send --to <owner>]")
         return 2
@@ -7786,7 +7829,11 @@ def main(argv):
             print("LEGACY_UPDATE_DISABLED")
             return 1
     if cmd == "version-check":
-        return cmd_version_check(notify="--notify" in argv)
+        notify = "--notify" in argv
+        if notify and os.environ.get("ILINK_ENABLE_LEGACY_SEND") != "1":
+            print("LEGACY_SEND_DISABLED")
+            return 1
+        return cmd_version_check(notify=notify)
     if cmd == "update-offer-check":
         owner = argv[2] if len(argv) > 2 else None
         return cmd_update_offer_check(owner)
@@ -7815,6 +7862,9 @@ def main(argv):
             print("usage: ilink.py send <to> <ctx> <text> [--key <id>] "
                   "(--key needs a value)", file=sys.stderr)
             return 2
+        if os.environ.get("ILINK_ENABLE_LEGACY_SEND") != "1":
+            print("LEGACY_SEND_DISABLED")
+            return 1
         return cmd_send(argv[2], argv[3], argv[4], key=key)
     if cmd == "proactive":
         if not _need(argv, 4, "ilink.py proactive <owner> <text> --task <id> --key <id>"):
@@ -7841,6 +7891,9 @@ def main(argv):
             print(f"usage: ilink.py {cmd} <to> <ctx> <path> [--key <id>] "
                   "(--key needs a value)", file=sys.stderr)
             return 2
+        if os.environ.get("ILINK_ENABLE_LEGACY_SEND") != "1":
+            print("LEGACY_SEND_DISABLED")
+            return 1
         return cmd_send_media(argv[2], argv[3], argv[4],
                               {"send-image": 2, "send-file": 4,
                                "send-video": 5}[cmd], key=key)

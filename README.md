@@ -211,7 +211,7 @@ python3 ilink.py login <qrcode-id>     # 登录态存入 data/session.json
 
 # 2. 在微信发送 bind 输出的配对码，在主聊天确认候选后提交 claim。
 python3 ilink.py bind
-python3 ilink.py bind-confirm <claim-id>
+python3 ilink.py bind-confirm <owner-id> <claim-id>
 
 # 3. 起长轮询（--echo 是演示 handler，收到什么回什么）
 python3 daemon.py --echo
@@ -237,7 +237,7 @@ Muse 的运行环境里通常也没有 Docker。）登录态和媒体存在 `./d
 docker compose run --rm bot python3 ilink.py qrcode        # 扫码登录一次
 docker compose run --rm bot python3 ilink.py login <qrcode-id>
 docker compose run --rm bot python3 ilink.py bind
-docker compose run --rm bot python3 ilink.py bind-confirm <claim-id>
+docker compose run --rm bot python3 ilink.py bind-confirm <owner-id> <claim-id>
 docker compose up -d                                        # 默认 --echo 模式
 ```
 
@@ -245,7 +245,7 @@ docker compose up -d                                        # 默认 --echo 模�
 
 ```bash
 python3 ilink.py bind                                   # print a short-lived pairing code
-python3 ilink.py bind-confirm <claim-id>                # confirm from the trusted operator session
+python3 ilink.py bind-confirm <owner-id> <claim-id>                # confirm from the trusted operator session
 python3 ilink.py poll                                   # 拉一轮新消息（JSON）
 python3 ilink.py send <user_id> <context_token> -       # 发回复（正文走 stdin）
 python3 ilink.py proactive <user_id> -                  # 主动推送（正文走 stdin）

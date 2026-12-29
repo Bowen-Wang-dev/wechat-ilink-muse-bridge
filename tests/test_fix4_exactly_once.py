@@ -269,6 +269,9 @@ class KeyBindingTest(unittest.TestCase):
         self.assertIn("--key", err.getvalue())
 
     def test_pop_key_with_value_still_works(self):
+        policy = mock.patch.dict(os.environ, {"ILINK_ENABLE_LEGACY_SEND": "1"})
+        policy.start()
+        self.addCleanup(policy.stop)
         with mock.patch.object(ilink, "api",
                                return_value={"code": 0, "message_id": "m"}):
             code, out = _run(ilink.main, ["ilink.py", "send", "u1", "ctx-1",

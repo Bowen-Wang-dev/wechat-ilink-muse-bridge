@@ -24,7 +24,7 @@
 set -euo pipefail
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
-BRIDGE=${ILINK_BRIDGE_DIR:-$HOME/workspace/wechat-bridge}
+BRIDGE=${ILINK_DATA_DIR:-${ILINK_BRIDGE_DIR:-$HOME/wechat-ilink-data}}
 PENDING=$STATE_DIR/ilink-pending.json
 PROC=$STATE_DIR/ilink-processing.json
 WSTATE=${PENDING_WATCHDOG_STATE:-$BRIDGE/pending-watchdog-state.json}

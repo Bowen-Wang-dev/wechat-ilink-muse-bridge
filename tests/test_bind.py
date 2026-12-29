@@ -64,41 +64,44 @@ class PairingTest(unittest.TestCase):
 
     def test_only_operator_confirmation_creates_owner(self):
         self.candidate()
-        self.assertEqual(self.command("bind-confirm", "different")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "different")[0], 1)
         self.assertEqual(ilink.load_owner_ids(), set())
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 0)
+        self.assertEqual(self.command("bind-confirm", "different-owner", "claim")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 0)
         self.assertEqual(ilink.load_owner_ids(), {"owner"})
         self.assertEqual(ilink.load_session()["cursor"], "after")
         self.assertEqual(ilink.load_bind_state(), {})
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 1)
 
     def test_existing_owner_and_corrupt_owner_deny_recovery(self):
         self.candidate()
         self.write_owner(["existing"])
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 1)
         self.assertEqual(self.command("bind")[0], 1)
         self.assertEqual(ilink.load_owner_ids(), {"existing"})
         (self.root / "owner.json").write_text("{broken")
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 1)
         self.assertEqual(self.command("bind", "--force")[0], 2)
 
     def test_previous_session_and_expired_claim_cannot_be_confirmed(self):
         self.candidate()
         claim = ilink.load_bind_state()
         ilink.save_session({"bot_token": "different"})
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 1)
         ilink.save_session(self.session)
         claim["expires"] = time.time() - 1
         ilink.save_bind_state(claim)
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 1)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 1)
 
     def test_attempts_are_bounded_and_confirmation_never_begins(self):
         messages = [self.message("PAIR " + "b" * 32, "other", i)
                     for i in range(1, ilink.BIND_MAX_ATTEMPTS + 1)]
-        with mock.patch.object(ilink, "api", return_value={"msgs": messages}):
+        with mock.patch.object(ilink, "api", return_value={"msgs": messages, "get_updates_buf": "after"}):
             code, output = self.command("bind", "5")
         self.assertEqual(code, 1)
         self.assertIn("BIND_ATTEMPTS_EXHAUSTED", output)
+        self.assertEqual(ilink.load_session()["cursor"], "after")
+        self.assertEqual(set(ilink.load_seen()), {str(message["message_id"]) for message in messages})
         self.assertEqual(ilink.load_owner_ids(), set())
         self.assertEqual(ilink.load_bind_state(), {})
 
@@ -117,10 +120,11 @@ class PairingTest(unittest.TestCase):
 
     def test_revoke_rejects_old_claim_and_push_grant_even_after_repairing(self):
         self.candidate()
-        self.assertEqual(self.command("bind-confirm", "claim")[0], 0)
+        self.assertEqual(self.command("bind-confirm", "owner", "claim")[0], 0)
         self.assertEqual(self.command("grant-push", "owner", "daily")[0], 0)
         self.assertTrue(ilink._push_granted(ilink._load_owner_config(), "owner", "daily"))
-        queued = {"msgs": [{"from_user_id": "owner", "owner_epoch": 1, "message_id": 10}]}
+        epoch = ilink._load_owner_config()["epochs"]["owner"]
+        queued = {"msgs": [{"from_user_id": "owner", "owner_epoch": epoch, "message_id": 10}]}
         (self.state / "ilink-pending.json").write_text(json.dumps(queued))
         code, output = self.command("claim")
         self.assertEqual(code, 0)
@@ -130,7 +134,7 @@ class PairingTest(unittest.TestCase):
         self.assertEqual(self.command("revoke-owner", "owner")[0], 0)
         self.assertEqual(self.command("claim-check", claim)[0], 1)
         self.assertNotIn("owner", ilink.load_contacts())
-        self.write_owner(["owner"], {"owner": 3})
+        self.write_owner(["owner"], {"owner": epoch + 2})
         self.assertFalse(ilink._push_granted(ilink._load_owner_config(), "owner", "daily"))
         self.assertEqual(self.command("claim-check", claim)[0], 1)
         self.assertEqual(self.command("claim-finish", claim)[0], 0)

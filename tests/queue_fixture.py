@@ -11,11 +11,13 @@ import os
 import sys
 import time
 
-if len(sys.argv) > 1 and sys.argv[1] in ("queue-land", "queue-recover"):
+if len(sys.argv) > 1 and sys.argv[1] in ("queue-land", "queue-ack", "queue-recover"):
     sys.path.insert(0, {str(CLIENT_PATH)!r})
     import ilink
     if sys.argv[1] == "queue-land":
         sys.exit(ilink.cmd_queue_land())
+    if sys.argv[1] == "queue-ack":
+        sys.exit(ilink.cmd_queue_ack())
     state = ilink._hook_state_dir()
     proc = os.path.join(state, "ilink-processing.json")
     age = int(sys.argv[2])

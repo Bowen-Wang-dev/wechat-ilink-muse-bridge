@@ -357,6 +357,19 @@ class HybridDaemonTest(unittest.TestCase):
         self.assertIsNotNone(self.pending())
         self.assertIn("COMMIT_FAILED", self.daemon_log())
 
+    def test_restart_commits_embedded_transaction_before_polling(self):
+        session = ilink.load_session()
+        with open(os.path.join(self.state, "ilink-pending.json"), "w") as f:
+            json.dump({"msgs": [dict(OWNER_MSG)], "commit": {
+                "ids": ["4242"], "cursor": "BUF-1", "previous_cursor": session["cursor"],
+                "session": ilink._session_identity(session),
+            }}, f)
+        ilink.api = make_fake_server([], self.calls)
+        self.run_daemon_once()
+        self.assertFalse(any(path == "ilink/bot/getupdates" for path, _ in self.calls))
+        self.assertEqual(ilink.load_session()["cursor"], "BUF-1")
+        self.assertNotIn("commit", self.pending())
+
     def test_commit_error_stays_visible_while_batch_unclaimed(self):
         # After a failed commit the next round must not overwrite the
         # status with "waiting" while the batch still sits in pending:

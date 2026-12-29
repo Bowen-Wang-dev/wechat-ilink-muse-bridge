@@ -260,7 +260,7 @@ python3 ilink.py login <qrcode-id>     # session saved to data/session.json
 
 # 2. Send the pairing code in WeChat, then confirm the candidate from the main chat.
 python3 ilink.py bind
-python3 ilink.py bind-confirm <claim-id>
+python3 ilink.py bind-confirm <owner-id> <claim-id>
 
 # 3. Start long polling (--echo is a demo handler: parrots everything back)
 python3 daemon.py --echo
@@ -293,7 +293,7 @@ don't have Docker anyway.) Session and media persist in the `./data` volume:
 docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
 docker compose run --rm bot python3 ilink.py login <qrcode-id>
 docker compose run --rm bot python3 ilink.py bind
-docker compose run --rm bot python3 ilink.py bind-confirm <claim-id>
+docker compose run --rm bot python3 ilink.py bind-confirm <owner-id> <claim-id>
 docker compose up -d                                       # --echo by default
 ```
 
@@ -301,7 +301,7 @@ Command cheat sheet:
 
 ```bash
 python3 ilink.py bind                                   # print a short-lived pairing code
-python3 ilink.py bind-confirm <claim-id>                # confirm from the trusted operator session
+python3 ilink.py bind-confirm <owner-id> <claim-id>                # confirm from the trusted operator session
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
 python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)

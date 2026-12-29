@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import subprocess
 import time
+import threading
 import unittest
 from unittest import mock
 
@@ -24,6 +25,10 @@ class BridgePolicyTest(unittest.TestCase):
         self.patch(mock.patch.multiple(
             ilink, BRIDGE=str(self.root), SESSION_FILE=str(self.root / "session.json"),
             CONTACTS_FILE=str(self.root / "contacts.json"),
+            SEEN_FILE=str(self.root / "seen_ids.json"),
+            SEND_LEDGER_FILE=str(self.root / "send_ledger.json"),
+            SEND_LEDGER_LOCK_FILE=str(self.root / "send_ledger.lock"),
+            SEND_AUDIT_FILE=str(self.root / "send_audit.jsonl"),
         ))
         ilink.save_session({"bot_token": "test-session"})
         self.write_owner()
@@ -139,3 +144,94 @@ class BridgePolicyTest(unittest.TestCase):
         second = dict(first, kind="text")
         self.assertEqual(ilink._merge_queue_entries([first, second], [first, second]),
                          [first, second])
+
+
+    def test_legacy_send_is_disabled_even_for_current_owner(self):
+        with mock.patch.dict(os.environ, {"ILINK_ENABLE_LEGACY_SEND": "0"}):
+            with mock.patch.object(ilink, "cmd_send") as send:
+                self.assertEqual(self.command("send", "owner", "context", "hello"), 1)
+                send.assert_not_called()
+
+    def test_scoped_cursor_cannot_overwrite_newer_state_or_another_session(self):
+        scope = ilink._session_identity(ilink.load_session())
+        first = {"cursor": "first", "previous_cursor": "", "session": scope, "ids": ["1"]}
+        self.assertEqual(ilink._commit_payload(first), (True, "COMMIT_OK"))
+        self.assertEqual(ilink._commit_payload(first), (True, "COMMIT_OK"))
+        second = {"cursor": "second", "previous_cursor": "first", "session": scope}
+        self.assertEqual(ilink._commit_payload(second), (True, "COMMIT_OK"))
+        self.assertEqual(ilink._commit_payload(first), (False, "COMMIT_ERROR:cursor_changed"))
+        ilink.save_session({"bot_token": "other-session"})
+        self.assertEqual(ilink._commit_payload(first), (False, "COMMIT_ERROR:session_changed"))
+        self.assertNotIn("cursor", ilink.load_session())
+
+    def test_media_retry_uses_same_id_only_for_same_file_bytes(self):
+        path = self.root / "attachment.dat"
+        first, sent = ilink._media_send_intent("media", "owner", path, b"before", 4, 0)
+        self.assertFalse(sent)
+        with self.assertRaises(ilink.SendKeyBindingMismatch):
+            ilink._media_send_intent("media", "owner", path, b"after", 4, 0)
+        self.assertEqual(ilink._media_send_intent("media", "owner", path, b"before", 4, 0),
+                         (first, False))
+        ilink._mark_send_ledger_sent("media", first)
+        self.assertEqual(ilink._media_send_intent("media", "owner", path, b"before", 4, 0),
+                         (first, True))
+        with self.assertRaises(ilink.SendKeyBindingMismatch):
+            ilink._media_send_intent("media", "owner", path, b"after", 4, 0)
+
+    def test_media_retry_prevents_claim_until_terminal(self):
+        pending = self.state / "ilink-pending.json"
+        processing = self.state / "ilink-processing.json"
+        entry = {"from_user_id": "owner", "owner_epoch": 0, "message_id": "media",
+                 "media_status": "retry_wait", "media_item": {}, "media_type": 4}
+        pending.write_text(json.dumps({"msgs": [entry]}))
+        self.assertEqual(self.command("claim"), 3)
+        self.assertTrue(pending.exists())
+        processing.write_text(json.dumps({"claim": "legacy", "msgs": [entry]}))
+        self.assertEqual(self.command("claim-finish", "legacy"), 3)
+        self.assertTrue(processing.exists())
+        with mock.patch.object(ilink, "download_media_item", return_value=(None, "incomplete")):
+            with mock.patch.object(ilink, "MEDIA_FETCH_MAX_ATTEMPTS", 1):
+                self.assertEqual(ilink._fetch_media_file(processing), (0, 1, 0))
+        self.assertEqual(self.command("claim-finish", "legacy"), 0)
+        self.assertFalse(processing.exists())
+
+    def test_interrupted_download_keeps_attempt_and_does_not_hold_queue_lock(self):
+        pending = self.state / "ilink-pending.json"
+        pending.write_text(json.dumps({"msgs": [{
+            "from_user_id": "owner", "owner_epoch": 0, "media_type": 4,
+            "media_item": {}, "media_status": "pending",
+        }]}))
+        started = threading.Event()
+        released = threading.Event()
+        errors = []
+
+        def wait_for_interrupt(*args, **kwargs):
+            started.set()
+            if not released.wait(5):
+                raise AssertionError("download release was not signalled")
+            raise KeyboardInterrupt()
+
+        def run_download():
+            try:
+                ilink._fetch_media_file(pending)
+            except BaseException as error:
+                errors.append(error)
+
+        with mock.patch.object(ilink, "download_media_item", side_effect=wait_for_interrupt) as download:
+            worker = threading.Thread(target=run_download)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.command("claim"), 3)
+                self.assertEqual(ilink._fetch_media_file(pending), (0, 0, 0))
+            finally:
+                released.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(download.call_count, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], KeyboardInterrupt)
+        entry = json.loads(pending.read_text())["msgs"][0]
+        self.assertEqual(entry["media_attempts"], 1)
+        self.assertEqual(entry["media_status"], "retry_wait")
+        self.assertIn("media_item", entry)

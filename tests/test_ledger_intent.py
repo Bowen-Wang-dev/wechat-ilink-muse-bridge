@@ -309,7 +309,7 @@ class LedgerWriteFailureTest(unittest.TestCase):
         self.assertEqual(_ledger()["k-mark-fail"]["status"], "sent")
 
     def test_media_intent_write_failure_aborts_before_upload(self):
-        path = os.path.join(DATA_DIR, "pic.jpg")
+        path = os.path.join(ilink._outbox_dir(create=True), "pic.jpg")
         with open(path, "wb") as f:
             f.write(b"\xff\xd8\xff\xe0fake-jpeg")
         uploads = mock.Mock()
@@ -464,12 +464,15 @@ class LedgerFailClosedTest(unittest.TestCase):
     def test_corrupt_ledger_media_intent_aborts_before_upload(self):
         with open(ilink.SEND_LEDGER_FILE, "w") as f:
             f.write("garbage{")
+        path = os.path.join(ilink._outbox_dir(create=True), "fixture.png")
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nfixture")
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
         upload = mock.Mock()
         with mock.patch.object(ilink, "api", api), \
                 mock.patch.object(ilink, "_upload_media", upload):
             code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
-                             "/nonexistent/x.png", 2, key="k-media-corrupt")
+                             path, 2, key="k-media-corrupt")
         self.assertEqual(code, 1)
         self.assertIn("LEDGER_CORRUPT", out)
         self.assertEqual(upload.call_count, 0)

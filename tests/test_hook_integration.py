@@ -174,8 +174,8 @@ class HookIntegrationTest(unittest.TestCase):
 
     def test_failed_commit_keeps_queue(self):
         calls = self.run_hook(BATCH, extra_env={"FAKE_COMMIT_FAIL": "1"})
-        self.assertIn("new_wechat_messages", calls)
-        self.assertEqual(self.pending(), {"msgs": json.loads(BATCH)["msgs"]})
+        self.assertNotIn("new_wechat_messages", calls)
+        self.assertEqual(self.pending(), json.loads(BATCH))
         with open(os.path.join(self.bridge, "poll.log")) as f:
             self.assertIn("COMMIT_FAILED", f.read())
 
@@ -357,39 +357,33 @@ class HookIntegrationTest(unittest.TestCase):
         self.assertEqual(calls.strip(), "")
         self.assertIsNone(self.pending())
 
-    def test_failed_commit_is_deferred_via_ledger_not_duplicated(self):
-        # Round 1: the batch lands, commit fails -> the payload must
-        # persist in the commit ledger and COMMIT_FAILED is logged.
+    def test_embedded_commit_recovers_when_separate_staging_is_missing(self):
+        # Simulate the crash after atomic queue landing and before the
+        # cursor staging file was created.
+        pending = os.path.join(self.state, "ilink-pending.json")
+        with open(pending, "w") as f:
+            f.write(BATCH)
+        calls = self.run_hook(EMPTY)
+        self.assertIn('COMMIT {"cursor":"B2","ids":["7"]} ORDER_OK', calls)
+        self.assertIn("pending_wechat_messages", calls)
+        self.assertEqual(self.pending(), {"msgs": json.loads(BATCH)["msgs"]})
+
+    def test_failed_commit_is_retried_before_worker_wakes(self):
         open(os.path.join(self.bridge, "fail_commit_once"), "w").close()
         ledger = os.path.join(self.state, "ilink-commit-pending.json")
         calls1 = self.run_hook(BATCH)
-        self.assertIn("new_wechat_messages", calls1)
+        self.assertNotIn("WAKE", calls1)
         self.assertIn("COMMIT_FAIL", calls1)
-        self.assertEqual(self.pending(),
-                         {"msgs": json.loads(BATCH)["msgs"]})
+        self.assertEqual(self.pending(), json.loads(BATCH))
         with open(ledger) as f:
             self.assertEqual(json.load(f), {"cursor": "B2", "ids": ["7"]})
-        with open(os.path.join(self.bridge, "poll.log")) as f:
-            self.assertIn("COMMIT_FAILED", f.read())
-        # The worker claims the batch (queue drained) before round 2.
-        os.remove(os.path.join(self.state, "ilink-pending.json"))
-        open(self.calls, "w").close()  # trace only round 2 from here
-        # Round 2: the ledger is retried BEFORE polling and succeeds;
-        # with the cursor now at B2 the poll serves nothing new, so the
-        # batch is never queued a second time and the ledger is gone.
-        calls2 = self.run_hook(BATCH, extra_env={"FAKE_OUT2": EMPTY})
-        self.assertIn('COMMIT {"cursor":"B2","ids":["7"]}', calls2)
-        # the retry lands before round 2's own (empty-batch) commit
-        self.assertLess(calls2.index('COMMIT {"cursor":"B2"'),
-                        calls2.index('COMMIT {"cursor":"B9"'))
-        self.assertNotIn("new_wechat_messages", calls2)
-        self.assertIsNone(self.pending())
+        open(self.calls, "w").close()
+        calls2 = self.run_hook(EMPTY)
+        self.assertIn('COMMIT {"cursor":"B2","ids":["7"]} ORDER_OK', calls2)
+        self.assertIn("pending_wechat_messages", calls2)
+        self.assertNotIn('COMMIT {"cursor":"B9"', calls2)
+        self.assertEqual(self.pending(), {"msgs": json.loads(BATCH)["msgs"]})
         self.assertFalse(os.path.exists(ledger))
-        # Final cursor: B2 via the retried ledger, then B9 via round
-        # 2's own empty-batch commit — monotonically advanced, and the
-        # B2 batch was committed exactly once (see COMMIT order above).
-        with open(os.path.join(self.bridge, "cursor")) as f:
-            self.assertEqual(f.read(), "B9")
 
     def test_pending_wake_reports_real_message_count(self):
         # Regression (2026-10-22 review): the pending branch counted with

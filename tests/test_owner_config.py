@@ -131,7 +131,10 @@ class OwnerConfigTest(unittest.TestCase):
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(payload["msgs"], [])
-        self.assertEqual(payload["commit"], {"cursor": "BUF-2", "ids": ["4242"]})
+        self.assertEqual(payload["commit"], {
+            "cursor": "BUF-2", "ids": ["4242"], "previous_cursor": "BUF-1",
+            "session": ilink._session_identity(ilink.load_session()),
+        })
 
     def test_valid_empty_owner_ids_still_denies_but_commits(self):
         self._write_owner('{"owner_ids": []}')

@@ -36,7 +36,7 @@ if [ "${HATCH_HOOK_DRY_RUN:-0}" = 1 ]; then
   printf '%s\n' "dry-run: no runtime, network or queue changes"
   exit 0
 fi
-unset ILINK_MEDIA_URL_ALLOW_LOOPBACK ILINK_ENABLE_LEGACY_UPDATE
+unset ILINK_MEDIA_URL_ALLOW_LOOPBACK ILINK_ENABLE_LEGACY_UPDATE ILINK_ENABLE_LEGACY_SEND
 # L-05: the hook runtime is sourced code — refuse to run when its
 # location is unset (set -u would otherwise abort with a cryptic
 # error), unreadable, symlinked, or writable by other users.
@@ -631,10 +631,53 @@ elif [ "$(astate downlink_dead_since)" -gt 0 ]; then
   fi
 fi
 
+# A nonempty batch carries its commit alongside the messages at first
+# landing. The worker can claim it only after this exact commit succeeds.
+submit_commit() {
+  local payload=$1 ctmp="$COMMIT_PENDING.tmp.$$"
+  [ -n "$payload" ] || return 0
+  if ! { printf '%s' "$payload" > "$ctmp" && sync "$ctmp" &&
+         mv "$ctmp" "$COMMIT_PENDING" && sync "$STATE_DIR"; }; then
+    log_line "COMMIT_STAGE_FAILED: cursor left unchanged"
+    return 1
+  fi
+  if ! printf '%s' "$payload" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
+    log_line "COMMIT_FAILED: payload kept in $COMMIT_PENDING, retried next round"
+    return 1
+  fi
+  if ! printf '%s' "$payload" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" queue-ack; then
+    log_line "COMMIT_ACK_FAILED: batch remains unclaimable until retry"
+    return 1
+  fi
+  rm -f "$COMMIT_PENDING"
+}
+
+# The Python client persists an attempt before downloading. A killed
+# fetch leaves a retry record and releases its separate downloader lock.
+fetch_pending_media() {
+  if ! timeout --kill-after=5s 45s python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" \
+      fetch-media --pending-ready >>"$POLLLOG" 2>&1; then
+    silent "attachments still pending or fetch interrupted"
+    exit 0
+  fi
+}
+
+# Older profiles may already have claimed attachments while retrying.
+# Give these a bounded pass so claim-finish can eventually succeed.
+if [ -s "$PROC" ] && jq -e 'any(.msgs[]?; .media_status == "pending" or .media_status == "retry_wait")' "$PROC" >/dev/null 2>&1; then
+  timeout --kill-after=5s 45s python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" fetch-media "$PROC" \
+    >>"$POLLLOG" 2>&1 || log "processing attachment fetch deferred"
+fi
+
 # 有未处理的消息（上一轮拉到、agent 还没吃完）：直接 wake，不再拉新的
 if [ -s "$PENDING" ] && cnt=$(queue_count "$PENDING") && [ -e "$PENDING" ]; then
   if [ "$cnt" -gt 0 ] 2>/dev/null; then
     log "pending $cnt messages waiting"
+    embedded_commit=$(jq -c '.commit // empty' "$PENDING")
+    if [ -n "$embedded_commit" ] && { ! flock -n 8 || ! submit_commit "$embedded_commit"; }; then
+      silent "pending batch commit will be retried"
+      exit 0
+    fi
     # Leftover batches also light the typing indicator immediately (owner only)
     owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
     sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
@@ -642,7 +685,7 @@ if [ -s "$PENDING" ] && cnt=$(queue_count "$PENDING") && [ -e "$PENDING" ]; then
       python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
     fi
     if [ "$DRY" != "1" ]; then
-      python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
+      fetch_pending_media
     fi
     if warm_alive; then
       log "warm worker on duty, $cnt pending left to it"
@@ -835,38 +878,13 @@ else
     fi
     cnt=$(printf '%s' "$out" | jq '[.msgs[]?] | length' 2>/dev/null || echo 0)
     commit_json=$(printf '%s' "$out" | jq -c '.commit // empty' 2>/dev/null || true)
-    # 提交本轮 poll（推进游标 + 记 seen）：只能在批次可靠落盘之后调用。
-    # payload 先原子落盘成待提交账本再调 commit、成功才删账本：进程在
-    # 前后任一步崩溃，账本都还在，下轮开头先补交（见 flush_commit_pending）。
-    # 失败不中断本轮（批次已在队列里、worker 照常处理），COMMIT_FAILED
-    # 记入 poll.log 并注明账本位置——失败只是延迟，不与重拉交叠。
-    do_commit() {
-      if [ "$DRY" != "1" ] && [ -n "$commit_json" ]; then
-        local ctmp="$COMMIT_PENDING.tmp.$$"
-        # Fix4 L-12: fsync the staging file before the rename (and
-        # the state dir after it), like ilink.py's _atomic_write —
-        # a power cut mid-write used to lose the payload and force a
-        # re-fetch of the whole batch.
-        if ! { printf '%s' "$commit_json" > "$ctmp" && sync "$ctmp" &&
-               mv "$ctmp" "$COMMIT_PENDING" && sync "$STATE_DIR"; }; then
-          log_line "COMMIT_STAGE_FAILED: cursor left unchanged"
-          return 0
-        fi
-        if printf '%s' "$commit_json" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
-          rm -f "$COMMIT_PENDING"
-        else
-          echo "[$(now)] COMMIT_FAILED: payload kept in $COMMIT_PENDING, retried next round" >> "$POLLLOG"
-          trim_poll_log
-        fi
-      fi
-    }
     if [ "${cnt:-0}" -gt 0 ] 2>/dev/null; then
       if [ "$DRY" = "1" ]; then
         # dry 不落盘、不提交：消息留给正式轮询去拉，避免重复入队
         silent "dry-run: $cnt messages fetched, left uncommitted for live poll"
       else
         # 原子写入 pending（只写 msgs，保持队列文件既有格式）
-        if ! printf '%s' "$out" | jq -c '{msgs}' |
+        if ! printf '%s' "$out" | jq -c '{msgs, commit}' |
             python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" queue-land; then
           log_line "QUEUE_LAND_FAILED: cursor left unchanged"
           silent "queue landing failed"
@@ -881,14 +899,17 @@ else
         if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
           python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
         fi
-        do_commit
+        if ! submit_commit "$commit_json"; then
+          silent "pending batch commit will be retried"
+          exit 0
+        fi
         # Media downloads run after landing + commit, never inside poll
         # (review 2026-12-10, P1): fetch-media patches the batch in
         # place (pending -> ready/failed) so the worker never sees an
         # ambiguous "no media" entry. Best-effort; a failure leaves
         # the explicit pending/failed status for the worker.
         if [ "$DRY" != "1" ]; then
-          python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
+          fetch_pending_media
         fi
         rec_extra=""
         if [ -n "$recovered" ]; then rec_extra=",\"recovered\":$recovered"; fi
@@ -905,14 +926,20 @@ else
         fi
       fi
     elif [ -n "$recovered" ]; then
-      do_commit
+      if ! submit_commit "$commit_json"; then
+        silent "cursor commit will be retried"
+        exit 0
+      fi
       if [ "$DRY" != "1" ]; then
         wake "recovered" "$recovered"
       else
         silent "dry-run: would wake recovered"
       fi
     else
-      do_commit
+      if ! submit_commit "$commit_json"; then
+        silent "cursor commit will be retried"
+        exit 0
+      fi
       silent "no new messages"
     fi
   fi

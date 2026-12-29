@@ -109,7 +109,10 @@ class PollCommitTest(unittest.TestCase):
         out = run_poll()
         self.assertEqual(len(out["msgs"]), 1)
         self.assertEqual(out["msgs"][0]["text"], "hello")
-        self.assertEqual(out["commit"], {"cursor": "BUF-2", "ids": ["4242"]})
+        self.assertEqual(out["commit"], {
+            "cursor": "BUF-2", "ids": ["4242"], "previous_cursor": "BUF-1",
+            "session": ilink._session_identity(ilink.load_session()),
+        })
         # neither the cursor nor the seen set moved
         self.assertEqual(self.session_cursor(), "BUF-1")
         self.assertEqual(ilink.load_seen(), [])
