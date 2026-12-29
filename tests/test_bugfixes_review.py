@@ -26,6 +26,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from queue_fixture import with_queue_client
 from unittest import mock
 
 try:
@@ -152,7 +154,7 @@ class DaemonStaleProcessingRecoveryTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, "ilink-pending.json")))
         self.assertFalse(os.path.exists(os.path.join(self.state, ilink.DAEMON_STUCK_RECYCLED_NAME)))
 
-    def test_rolls_back_pending_hardlink_when_unlink_proc_fails(self):
+    def test_recovery_can_retry_after_processing_unlink_fails(self):
         proc = self._write_proc([{"message_id": 55, "text": "rollback-me"}])
         pending = os.path.join(self.state, "ilink-pending.json")
         st = os.stat(proc)
@@ -166,9 +168,11 @@ class DaemonStaleProcessingRecoveryTest(unittest.TestCase):
 
         with mock.patch("ilink.os.unlink", side_effect=fail_unlink_proc):
             self.assertFalse(ilink._daemon_recycle_stale_processing(self.state, now=now_s))
-        self.assertFalse(os.path.exists(pending))
-        self.assertTrue(os.path.exists(proc))
-        self.assertFalse(os.path.exists(os.path.join(self.state, ilink.DAEMON_STUCK_RECYCLED_NAME)))
+        self.assertTrue(os.path.exists(pending))
+        self.assertTrue(ilink._daemon_recycle_stale_processing(self.state, now=now_s))
+        with open(pending) as f:
+            self.assertEqual([entry["message_id"] for entry in json.load(f)["msgs"]], [55])
+        self.assertFalse(os.path.exists(proc))
 
     def test_skips_when_ctime_within_600s(self):
         proc = self._write_proc()
@@ -178,17 +182,17 @@ class DaemonStaleProcessingRecoveryTest(unittest.TestCase):
         self.assertTrue(os.path.exists(proc))
         self.assertFalse(os.path.exists(os.path.join(self.state, "ilink-pending.json")))
 
-    def test_skips_when_pending_nonempty(self):
+    def test_merges_when_pending_nonempty(self):
         proc = self._write_proc([{"message_id": 77, "text": "old"}])
         pending = os.path.join(self.state, "ilink-pending.json")
         with open(pending, "w") as f:
             json.dump({"msgs": [{"message_id": 88, "text": "newer"}]}, f)
         st = os.stat(proc)
         now_s = max(st.st_ctime, st.st_mtime) + 700
-        self.assertFalse(ilink._daemon_recycle_stale_processing(self.state, now=now_s))
-        self.assertTrue(os.path.exists(proc))
+        self.assertTrue(ilink._daemon_recycle_stale_processing(self.state, now=now_s))
+        self.assertFalse(os.path.exists(proc))
         with open(pending) as f:
-            self.assertEqual(json.load(f)["msgs"][0]["message_id"], 88)
+            self.assertEqual([entry["message_id"] for entry in json.load(f)["msgs"]], [77, 88])
 
     def test_cmd_daemon_once_recycles_stale_processing(self):
         proc = self._write_proc([{"message_id": 99, "text": "from-daemon"}])
@@ -248,6 +252,8 @@ elif cmd == "commit":
 elif cmd in ("typing", "fetch-media", "version-check"):
     sys.exit(0)
 """
+
+FAKE_ILINK = with_queue_client(FAKE_ILINK)
 
 EMPTY_POLL = json.dumps({"msgs": [], "commit": {"cursor": "B9", "ids": []}})
 ONE_MSG_POLL = json.dumps({

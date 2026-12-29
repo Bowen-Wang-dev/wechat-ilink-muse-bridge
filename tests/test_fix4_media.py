@@ -22,6 +22,9 @@ import tempfile
 import threading
 import time
 import unittest
+import stat
+import types
+from unittest.mock import patch as _patch
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -107,14 +110,14 @@ class TotalTimeoutTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths(self)
-        self._orig_urlopen = urllib.request.urlopen
-        self.addCleanup(setattr, urllib.request, "urlopen",
+        self._orig_urlopen = ilink._open_media_download
+        self.addCleanup(setattr, ilink, "_open_media_download",
                         self._orig_urlopen)
 
     def test_zero_deadline_stops_after_first_chunk(self):
         resp = _FakeResp([b"abc", b"def", b"ghi"],
                          headers={"Content-Length": "9"})
-        urllib.request.urlopen = lambda req, timeout=None: resp
+        ilink._open_media_download = lambda req, timeout=None: resp
         status, data, total, complete = ilink._http_get_range(
             "https://cdn.example/slow", total_timeout=0)
         self.assertFalse(complete)
@@ -125,7 +128,7 @@ class TotalTimeoutTest(unittest.TestCase):
         # long before the 10th chunk, and report incomplete.
         resp = _FakeResp([b"x" * 100] * 10,
                          headers={"Content-Length": "1000"}, delay=0.05)
-        urllib.request.urlopen = lambda req, timeout=None: resp
+        ilink._open_media_download = lambda req, timeout=None: resp
         _, data, _, complete = ilink._http_get_range(
             "https://cdn.example/drip", total_timeout=0.15)
         self.assertFalse(complete)
@@ -135,7 +138,7 @@ class TotalTimeoutTest(unittest.TestCase):
     def test_normal_read_still_completes(self):
         resp = _FakeResp([b"abc", b"def"],
                          headers={"Content-Length": "6"})
-        urllib.request.urlopen = lambda req, timeout=None: resp
+        ilink._open_media_download = lambda req, timeout=None: resp
         status, data, total, complete = ilink._http_get_range(
             "https://cdn.example/small")
         self.assertEqual((status, data, total, complete),
@@ -622,11 +625,14 @@ class UploadRetryTest(unittest.TestCase):
     cap re-check catches growth mid-read."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
         with open(ilink.SESSION_FILE, "w") as f:
             json.dump({"bot_token": "tok"}, f)
-        self._orig_urlopen = urllib.request.urlopen
-        self.addCleanup(setattr, urllib.request, "urlopen",
+        self._orig_urlopen = ilink._open_without_redirect
+        self.addCleanup(setattr, ilink, "_open_without_redirect",
                         self._orig_urlopen)
         patcher = mock.patch.object(ilink.time, "sleep", lambda *_a: None)
         patcher.start()
@@ -653,7 +659,7 @@ class UploadRetryTest(unittest.TestCase):
                 raise urllib.error.URLError("boom")
             return {"upload_param": "P"}
 
-        urllib.request.urlopen = lambda req, timeout=None: self._fake_upload_resp()
+        ilink._open_without_redirect = lambda req, timeout=None: self._fake_upload_resp()
         orig_api = ilink.api
         ilink.api = fake_api
         self.addCleanup(setattr, ilink, "api", orig_api)
@@ -670,7 +676,7 @@ class UploadRetryTest(unittest.TestCase):
                 raise urllib.error.URLError("cdn down")
             return self._fake_upload_resp()
 
-        urllib.request.urlopen = fake_urlopen
+        ilink._open_without_redirect = fake_urlopen
         orig_api = ilink.api
         ilink.api = lambda *a, **k: {"upload_param": "P"}
         self.addCleanup(setattr, ilink, "api", orig_api)
@@ -707,7 +713,7 @@ class UploadRetryTest(unittest.TestCase):
         self.assertEqual(calls["api"], 1)
 
     def test_send_image_rejects_non_image_bytes(self):
-        path = os.path.join(DATA_DIR, "fake.jpg")
+        path = os.path.join(ilink._outbox_dir(create=True), "fake.jpg")
         with open(path, "wb") as f:
             f.write(b"not an image at all, just text bytes")
         out = io.StringIO()
@@ -717,7 +723,7 @@ class UploadRetryTest(unittest.TestCase):
         self.assertIn("MEDIA_NOT_IMAGE", out.getvalue())
 
     def test_send_image_accepts_jpeg_magic(self):
-        path = os.path.join(DATA_DIR, "pic.jpg")
+        path = os.path.join(ilink._outbox_dir(create=True), "pic.jpg")
         with open(path, "wb") as f:
             f.write(b"\xff\xd8\xff\xe0" + b"fake-jpeg-body")
         fake_upload = {"media": {"encrypt_query_param": "x", "aes_key": "eQ==",
@@ -737,13 +743,14 @@ class UploadRetryTest(unittest.TestCase):
     def test_grown_file_refused_after_read(self):
         # getsize says 5 bytes (under the squeezed cap) but the file
         # actually holds 20: the post-read len() check must refuse.
-        path = os.path.join(DATA_DIR, "grow.bin")
+        path = os.path.join(ilink._outbox_dir(create=True), "grow.bin")
         with open(path, "wb") as f:
             f.write(b"y" * 20)
         old_cap = ilink.MEDIA_MAX_BYTES
         ilink.MEDIA_MAX_BYTES = 10
         try:
-            with mock.patch("os.path.getsize", return_value=5):
+            with mock.patch("os.fstat", return_value=types.SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_size=5)):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     code = ilink.cmd_send_media("u1", "ctx-1", path, 4)

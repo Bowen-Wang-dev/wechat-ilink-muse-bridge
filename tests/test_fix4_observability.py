@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -216,6 +217,9 @@ class VersionNotifyFix4Test(Fix4TestBase):
     M-26 (corrupt version_notify.json fails closed)."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         super().setUp()
         _write_json(os.path.join(DATA_DIR, "contacts.json"),
                     {"o1": {"context_token": "ctx"},

@@ -10,3 +10,24 @@ rescan_notified
 __pycache__/
 *.pyc
 .venv/
+
+# Runtime data also stays private when state is configured outside data/.
+.env
+.env.*
+owner.json
+bind_state.json
+qrcode.*
+llm_history.json
+ilink-*.json
+*.json.corrupt-*
+*.jsonl
+contacts.lock
+seen_ids.json
+quote_cache.json
+send_ledger.json
+version_notify.json
+unknown_senders.json
+outbox/
+*.bak-*
+AGENTS.md.new
+chatlog-*.md

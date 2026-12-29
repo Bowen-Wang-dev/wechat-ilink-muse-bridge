@@ -32,6 +32,8 @@ import subprocess
 import tempfile
 import unittest
 
+from queue_fixture import with_queue_client
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SCRIPT_SRC = os.path.join(ROOT, "examples", "muse-hook", "ilink-watch.sh")
 
@@ -79,6 +81,8 @@ elif len(sys.argv) > 1 and sys.argv[1] == "commit":
         with open(CURSOR_FILE, "w") as f:
             f.write(payload["cursor"])
 """
+
+FAKE_ILINK = with_queue_client(FAKE_ILINK)
 
 BATCH = json.dumps({
     "msgs": [{"from_user_id": "owner1", "message_type": 1, "message_id": 7,

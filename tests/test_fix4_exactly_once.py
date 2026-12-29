@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -109,6 +110,9 @@ class ClassifyNonDictTest(unittest.TestCase):
     """M-06: a legal JSON response that is not an object must not crash."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def test_classify_non_dict_is_app_error(self):
@@ -129,11 +133,6 @@ class ClassifyNonDictTest(unittest.TestCase):
         self.assertIn("SEND_FAILED", out)
         self.assertNotIn("Traceback", out)
 
-    def test_welcome_segment_non_dict_response(self):
-        with mock.patch.object(ilink, "_send_raw", return_value=[1, 2]):
-            ok, code = ilink._send_welcome_segment(
-                "u1", "ctx-1", "hi", "tok", "cid-1")
-        self.assertFalse(ok)
 
 
 class UnknownStateTest(unittest.TestCase):
@@ -216,6 +215,9 @@ class KeyBindingTest(unittest.TestCase):
     different binding is refused fail-closed, never silently reused."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def _send(self, to, text, key):
@@ -284,6 +286,9 @@ class ProactiveRetMinus2Test(unittest.TestCase):
     client-side rule.)"""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def test_ret_minus_2_with_message_id_no_retry(self):
@@ -337,6 +342,9 @@ class ShortCriticalSectionTest(unittest.TestCase):
     in-process (per-key lock) and reuse one client_id across processes."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def test_concurrent_same_key_threads_call_api_once(self):
@@ -452,8 +460,11 @@ class MediaRetryTest(unittest.TestCase):
     upload) is what gets one same-client_id network retry."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
-        self.path = os.path.join(DATA_DIR, "pic.jpg")
+        self.path = os.path.join(ilink._outbox_dir(create=True), "pic.jpg")
         with open(self.path, "wb") as f:
             # JPEG SOI magic: fix4-media's send-image magic check
             # (M-35) refuses image bytes without a known magic.
@@ -591,6 +602,9 @@ class LedgerCorruptBitTest(unittest.TestCase):
     status bit for the hook/keeper alert chain to read."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def test_health_sets_and_clears_corrupt_bit(self):
@@ -624,6 +638,9 @@ class VersionNotifyAndWelcomeTest(unittest.TestCase):
     are recorded in the ledger."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def test_version_notify_uses_deterministic_key(self):
@@ -643,46 +660,15 @@ class VersionNotifyAndWelcomeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(seen["key"], "version-notify:v9.9.9:owner-1")
 
-    def test_welcome_bubbles_recorded_in_ledger(self):
-        state_path = os.path.join(DATA_DIR, "bind_state.json")
-        state = {"owner_id": "owner-1", "context_token": "ctx-1",
-                 "claim_id": "claim-1", "welcome_sent": 0,
-                 "commit": {"ids": [], "cursor": ""}}
-        with open(state_path, "w") as f:
-            json.dump(state, f)
-        sends = {"n": 0}
-
-        def fake_raw(to, ctx, text, token, client_id=None):
-            sends["n"] += 1
-            return {"code": 0, "message_id": f"w{sends['n']}"}
-
-        with mock.patch.object(ilink, "_send_raw", side_effect=fake_raw):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink._deliver_pending_welcome("tok")
-            out = buf.getvalue()
-        self.assertEqual(code, 0)
-        self.assertIn("BIND_OK:owner-1", out)
-        self.assertEqual(sends["n"], len(ilink.WELCOME_MESSAGES))
-        for i in range(len(ilink.WELCOME_MESSAGES)):
-            ent = _ledger().get(f"welcome:claim-1:{i}")
-            self.assertIsNotNone(ent)
-            self.assertEqual(ent["status"], "sent")
-        # A re-run must not resend: the ledger says already sent.
-        with open(state_path, "w") as f:
-            json.dump(state, f)
-        with mock.patch.object(ilink, "_send_raw", side_effect=fake_raw):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink._deliver_pending_welcome("tok")
-        self.assertEqual(code, 0)
-        self.assertEqual(sends["n"], len(ilink.WELCOME_MESSAGES))
 
 
 class AuditAndTokenStaleTest(unittest.TestCase):
     """L-03, L-06, L-07, L-08."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths()
 
     def test_audit_file_created_0600(self):
@@ -712,23 +698,6 @@ class AuditAndTokenStaleTest(unittest.TestCase):
         self.assertEqual(first, 0)
         self.assertEqual(second, 10)
 
-    def test_bind_welcome_minus_14_uses_stale_window(self):
-        state_path = os.path.join(DATA_DIR, "bind_state.json")
-        state = {"owner_id": "owner-1", "context_token": "ctx-1",
-                 "claim_id": "claim-1", "welcome_sent": 0,
-                 "commit": {"ids": [], "cursor": ""}}
-        with open(state_path, "w") as f:
-            json.dump(state, f)
-        with mock.patch.object(ilink, "_send_welcome_segment",
-                               return_value=(False, -14)):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink._deliver_pending_welcome("tok")
-            out = buf.getvalue()
-        # Inside the 1h window this must be TOKEN_STALE (exit 3), not
-        # the old hard TOKEN_EXPIRED (exit 2).
-        self.assertEqual(code, 3)
-        self.assertIn("TOKEN_STALE", out)
 
     def test_clear_token_stale_after_ok_even_when_mark_fails(self):
         # A -14 first plants the stale marker; a later ok send whose

@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch as _patch
 import urllib.error
 import urllib.request
 from unittest import mock
@@ -119,6 +120,9 @@ def _run(fn, *args, **kwargs):
 
 class Fix4UpdateTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         ilink.BRIDGE = DATA_DIR
         ilink.VERSION = "1.2.0"
         ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")

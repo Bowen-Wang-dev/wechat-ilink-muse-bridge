@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -82,6 +83,9 @@ def _audit_entries():
 
 class RecordCheckTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_echo_confirms_and_removes(self):
@@ -138,6 +142,9 @@ class RecordCheckTest(unittest.TestCase):
 
 class SendRecordsPendingTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_send_records_pending(self):

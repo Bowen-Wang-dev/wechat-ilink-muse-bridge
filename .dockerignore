@@ -4,3 +4,16 @@ __pycache__/
 tests/
 examples/
 *.md
+.env
+.env.*
+**/owner.json
+**/bind_state.json
+**/session.json
+**/contacts.json
+**/qrcode.*
+**/outbox/
+**/media/
+**/llm_history.json
+**/send_ledger.json
+**/*.jsonl
+**/*.bak-*

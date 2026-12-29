@@ -31,30 +31,7 @@ a standalone `daemon.py`, and the Muse hook setup used in production.
 
 ## Quick deploy inside Muse
 
-Send this sentence to your Muse:
-
-```
-Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/gfydfhcf/wechat-ilink-muse-bridge
-```
-
-It will deploy everything itself by following [`AGENTS.md`](AGENTS.md) in the
-repo root — you only need to pick up WeChat once, at the QR-scan step.
-
-After login it will ask you to **send the bot a first message within 10
-minutes** to bind the owner: the first sender becomes the Owner and
-receives a four-part welcome (the fourth asks about subscribing to
-release reminders); if nobody messages in time, it reminds
-you again and reopens the binding window.
-
-One day-to-day flow worth knowing once deployed: **approving a new
-sender**. A message from someone outside the allowlist (say, your own
-second WeChat account) is ignored, but the sender's id is recorded in
-`data/unknown_senders.json` — the approval queue. To let them in, just
-say so in your main chat with Muse: it lists the pending ids with
-their sighting counts for your confirmation, then adds the approved one
-to `owner.json`, effective from the next poll. Approvals can only come
-from the main chat, never from inside a WeChat conversation — that lock
-keeps a stranger from talking their way onto the allowlist.
+This branch starts with Hook-only. After QR login, send the short-lived code in WeChat and confirm the candidate from the Muse main chat. See the [operating contract](AGENTS.md) for platform approval, setup, push grants, permissions and uninstall. The descriptions below of first-sender binding, automated updates, Hybrid and the standalone daemon reflect upstream design and optional paths.
 
 ## Features
 
@@ -281,12 +258,9 @@ pip install -r requirements.txt
 python3 ilink.py qrcode
 python3 ilink.py login <qrcode-id>     # session saved to data/session.json
 
-# 2. Bind the owner (required): open the 10-minute binding window, then
-#    send the bot any message. The first sender becomes the Owner and
-#    gets a four-part welcome confirming the binding (the fourth asks
-#    about subscribing to release reminders); on BIND_TIMEOUT
-#    just run the command again to reopen the window.
+# 2. Send the pairing code in WeChat, then confirm the candidate from the main chat.
 python3 ilink.py bind
+python3 ilink.py bind-confirm <claim-id>
 
 # 3. Start long polling (--echo is a demo handler: parrots everything back)
 python3 daemon.py --echo
@@ -318,14 +292,16 @@ don't have Docker anyway.) Session and media persist in the `./data` volume:
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
 docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # message the bot within 10 min to bind the owner
+docker compose run --rm bot python3 ilink.py bind
+docker compose run --rm bot python3 ilink.py bind-confirm <claim-id>
 docker compose up -d                                       # --echo by default
 ```
 
 Command cheat sheet:
 
 ```bash
-python3 ilink.py bind                                   # bind the owner (10-min window, first sender wins)
+python3 ilink.py bind                                   # print a short-lived pairing code
+python3 ilink.py bind-confirm <claim-id>                # confirm from the trusted operator session
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
 python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)
@@ -346,7 +322,7 @@ python3 ilink.py stats                                 # offline snapshot (no se
 python3 ilink.py preflight                             # pre-login environment check
 python3 ilink.py rotate-chatlog                        # archive past-month chatlog lines
 python3 ilink.py prune-media [--dry-run]               # media retention cleanup (default 30 days + 500MB)
-python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
+python3 ilink.py smoke-test                             # readiness probe, sending opt-in
 ```
 
 The data directory defaults to `./data/` and can be overridden with the
@@ -452,22 +428,7 @@ call now fails loudly instead of delivering a flag as a message.
 
 ## Security notes
 
-`data/session.json` is a **login credential**, equivalent to a password: keep
-it local, it is already in `.gitignore`, and **never commit or share it**.
-The same goes for chat logs and the contacts cache.
-
-**Owner allowlist (enforced in code)**: `owner_ids` in `data/owner.json`
-is the only set of senders that can wake the bot (`owner_id` is the
-primary). Note: one bridge binds one WeChat account at a time — listing
-several accounts in `owner_ids` does not bring a second one online;
-scanning with a second account drops the first. Run a separate instance
-per account. Anyone else's messages
-are dropped at poll time: never queued, never waking the agent, never
-written to the contacts cache, media never downloaded. The sender's id
-is only recorded in `data/unknown_senders.json` for manual approval.
-With no `owner.json` at all, **everyone is denied** — complete step 2 of
-the quick start (`bind`) first. The binding window is a setup-time,
-10-minute affair — never leave one open unattended.
+Keep session credentials, QR images, queue state, contacts and media in private directories outside Git. Pairing requires a short-lived code and explicit main-chat confirmation. The bridge checks the current Owner at admission, queue claim and send. Stage outbound media in the private outbox. See the [operating contract](AGENTS.md) for revocation, push grants, platform permission checks and uninstall.
 
 ## Acknowledgments
 

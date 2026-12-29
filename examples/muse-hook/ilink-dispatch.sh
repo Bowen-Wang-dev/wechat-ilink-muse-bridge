@@ -54,6 +54,7 @@
 #   ILINK_DISPATCH_MERGE_TARGET      事件合并的当日目标 epoch（默认当天 07:54，测试时覆盖）
 #   ILINK_DISPATCH_ROTATE_TARGET     轮转的当月目标 epoch（默认当月 1 号 03:54，测试时覆盖）
 set -uo pipefail
+umask 077
 
 # 时区钉死上海：宿主时钟是 UTC，而每日 07:54 / 每月 1 号 03:54 的
 # 目标时间是上海墙钟时间。不钉 TZ 时 `date -d "07:54:00"` 按 UTC
@@ -61,7 +62,8 @@ set -uo pipefail
 export TZ=Asia/Shanghai
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
-BRIDGE=${ILINK_BRIDGE_DIR:-$HOME/workspace/wechat-bridge}
+BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
+export ILINK_DATA_DIR="$BRIDGE" ILINK_HOOK_STATE_DIR="$STATE_DIR"
 STATE_FILE=${ILINK_DISPATCH_STATE_FILE:-$STATE_DIR/ilink-dispatch-state.json}
 LOCK_FILE=$STATE_DIR/ilink-dispatch.lock
 
@@ -75,7 +77,7 @@ ILINK_PY=(${ILINK_DISPATCH_ILINK_PY:-python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}"
 NOW=$(date +%s)
 mkdir -p "$STATE_DIR"
 
-TASKS="keeper pending-watchdog warm-typing watchdog reminder-watch context-refresh memory-merge chatlog-rotate"
+TASKS="keeper pending-watchdog warm-typing watchdog chatlog-rotate media-prune"
 
 # --- 状态文件读写（原子替换；文件损坏时视为全 0，下轮全部到期跑一次）---
 state_get() {
@@ -158,7 +160,9 @@ run_due_task() { # <key> <cmd...>
 }
 
 # --- 每轮必跑：keeper（unit 恢复 + pending 唤醒）---
-run_due_task keeper "${KEEPER_CMD[@]}"
+if [ "${ILINK_ENABLE_KEEPER:-0}" = 1 ]; then
+  run_due_task keeper "${KEEPER_CMD[@]}"
+fi
 
 # --- 满 5 分钟：pending 看门狗 + warm-typing ---
 if due_interval pending-watchdog 300; then
@@ -172,20 +176,10 @@ fi
 if due_interval watchdog 900; then
   run_due_task watchdog "${ILINK_PY[@]}" watchdog
 fi
-if due_interval reminder-watch 900; then
-  echo "DUE:reminder-watch"
+if due_interval media-prune 86400; then
+  run_due_task media-prune "${ILINK_PY[@]}" prune-media
 fi
 
-# --- 满 1 小时：快照生成（DUE，agent 做）---
-if due_interval context-refresh 3600; then
-  echo "DUE:context-refresh"
-fi
-
-# --- 每天 07:54 后：事件合并（DUE，agent 做）---
-MERGE_TARGET=${ILINK_DISPATCH_MERGE_TARGET:-$(date -d "$(date +%F) 07:54:00" +%s)}
-if due_after memory-merge "$MERGE_TARGET"; then
-  echo "DUE:memory-merge"
-fi
 
 # --- 每月 1 号 03:54 后：轮转（脚本型）---
 ROTATE_TARGET=${ILINK_DISPATCH_ROTATE_TARGET:-$(date -d "$(date +%Y-%m)-01 03:54:00" +%s)}

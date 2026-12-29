@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -73,6 +74,9 @@ def _audit_entries():
 
 class SendSilentDropTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_send_code0_without_message_id_fails(self):
@@ -101,6 +105,9 @@ class SendSilentDropTest(unittest.TestCase):
 
 class ProactiveSilentDropTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_silent_drop_both_attempts_fails(self):
@@ -142,21 +149,6 @@ class WelcomeSilentDropTest(unittest.TestCase):
     def setUp(self):
         _pin_paths(self)
 
-    def test_welcome_segment_code0_without_message_id_fails(self):
-        # The bind welcome bubbles used to accept code 0 alone, so a
-        # silent drop during bind would be recorded as delivered and
-        # the owner would never get the welcome.
-        with mock.patch.object(ilink, "_send_raw",
-                               return_value={"code": 0, "ret": 0}):
-            ok, code = ilink._send_welcome_segment(
-                "u1", "ctx-1", "hi", "tok", "cid-1")
-        self.assertFalse(ok)
-        with mock.patch.object(
-                ilink, "_send_raw",
-                return_value={"code": 0, "message_id": "m"}):
-            ok, code = ilink._send_welcome_segment(
-                "u1", "ctx-1", "hi", "tok", "cid-2")
-        self.assertTrue(ok)
 
 
 if __name__ == "__main__":

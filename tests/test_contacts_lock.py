@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch as _patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-contacts-")
@@ -37,6 +38,9 @@ ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
 
 class ContactsLockTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         ilink.BRIDGE = DATA_DIR
         ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
         ilink.CONTACTS_LOCK_FILE = os.path.join(DATA_DIR, "contacts.lock")

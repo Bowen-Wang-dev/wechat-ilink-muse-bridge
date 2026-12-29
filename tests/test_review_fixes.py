@@ -77,12 +77,12 @@ class ReviewFixesTest(unittest.TestCase):
         payload = {"msgs": [voice_msg], "get_updates_buf": "BUF2"}
         saved = (ilink.load_session, ilink.api, ilink.load_contacts,
                  ilink.save_contacts, ilink.download_media_item,
-                 ilink.load_owner_ids)
+                 ilink._load_owner_config)
         ilink.load_session = lambda: {"bot_token": "tok"}
         ilink.api = lambda *a, **k: payload
         ilink.load_contacts = lambda: {}
         ilink.save_contacts = lambda c: None
-        ilink.load_owner_ids = lambda: {"u1"}  # sender is the owner here
+        ilink._load_owner_config = lambda: {"owner_ids": ["u1"], "epochs": {}}  # sender is the owner here
         ilink.download_media_item = lambda item, t: (_ for _ in ()).throw(
             AssertionError("poll must not download media"))
         try:
@@ -92,7 +92,7 @@ class ReviewFixesTest(unittest.TestCase):
         finally:
             (ilink.load_session, ilink.api, ilink.load_contacts,
              ilink.save_contacts, ilink.download_media_item,
-             ilink.load_owner_ids) = saved
+             ilink._load_owner_config) = saved
         self.assertEqual(rc, 0)
         data = json.loads(out.getvalue())  # must parse as a single document
         self.assertEqual(len(data["msgs"]), 1)
@@ -111,12 +111,12 @@ class ReviewFixesTest(unittest.TestCase):
         payload = {"msgs": [voice_msg], "get_updates_buf": "BUF3"}
         saved = (ilink.load_session, ilink.api, ilink.load_contacts,
                  ilink.save_contacts, ilink.download_media_item,
-                 ilink.load_owner_ids)
+                 ilink._load_owner_config)
         ilink.load_session = lambda: {"bot_token": "tok"}
         ilink.api = lambda *a, **k: payload
         ilink.load_contacts = lambda: {}
         ilink.save_contacts = lambda c: None
-        ilink.load_owner_ids = lambda: {"u1"}  # sender is the owner here
+        ilink._load_owner_config = lambda: {"owner_ids": ["u1"], "epochs": {}}  # sender is the owner here
         ilink.download_media_item = lambda item, t: None
         try:
             out = io.StringIO()
@@ -125,7 +125,7 @@ class ReviewFixesTest(unittest.TestCase):
         finally:
             (ilink.load_session, ilink.api, ilink.load_contacts,
              ilink.save_contacts, ilink.download_media_item,
-             ilink.load_owner_ids) = saved
+             ilink._load_owner_config) = saved
         self.assertEqual(rc, 0)
         entry = json.loads(out.getvalue())["msgs"][0]
         self.assertEqual(entry["kind"], "voice")

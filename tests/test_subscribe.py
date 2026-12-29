@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-subscribe-")
@@ -86,12 +87,11 @@ class SubscribeTest(unittest.TestCase):
         self.assertEqual(data["owner_id"], "o1")
         self.assertAlmostEqual(data["asked_at"], int(time.time()), delta=5)
 
-    def test_welcome_includes_subscribe_question(self):
-        self.assertEqual(len(ilink.WELCOME_MESSAGES), 4)
-        self.assertIn("订阅", ilink.WELCOME_MESSAGES[3])
-        self.assertIn("取消订阅", ilink.WELCOME_MESSAGES[3])
 
     def test_cli_dispatch(self):
+        policy = mock.patch.dict(os.environ, {"ILINK_ENABLE_LEGACY_UPDATE": "1"})
+        policy.start()
+        self.addCleanup(policy.stop)
         code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o9"])
         self.assertEqual(code, 0)
         self.assertIn("SUBSCRIBED:o9", out)

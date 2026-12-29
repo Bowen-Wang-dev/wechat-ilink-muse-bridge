@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-login-")
@@ -71,8 +72,15 @@ class LoginCompletionTest(unittest.TestCase):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
                 os.remove(path)
-        with open(ilink.SESSION_FILE, "w") as f:
-            json.dump({}, f)
+        for name in ("CONTACTS_FILE", "SEEN_FILE", "SEND_LEDGER_FILE", "QUOTE_CACHE_FILE"):
+            patch = mock.patch.object(ilink, name, os.path.join(DATA_DIR, name.lower()))
+            patch.start()
+            self.addCleanup(patch.stop)
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        patch = mock.patch.dict(os.environ, {"ILINK_HOOK_STATE_DIR": state.name})
+        patch.start()
+        self.addCleanup(patch.stop)
         ilink.api = fake_api
         SCRIPT["statuses"] = []
         SCRIPT["qrcodes"] = []

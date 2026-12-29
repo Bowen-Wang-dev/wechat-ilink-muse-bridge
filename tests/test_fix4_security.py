@@ -103,13 +103,13 @@ class ValidateMediaUrlTest(unittest.TestCase):
                 def __exit__(self, *a):
                     return False
 
-                def read(self):
+                def read(self, size=-1):
                     return b'{"status": "confirmed"}'
 
             return Resp()
 
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
+        orig = ilink._open_without_redirect
+        ilink._open_without_redirect = fake_urlopen
         try:
             out = ilink._follow_login_redirect(
                 "https://ilinkai.weixin.qq.com/login/ok")
@@ -125,7 +125,7 @@ class ValidateMediaUrlTest(unittest.TestCase):
             out = ilink._follow_login_redirect("//evil.example/x")
             self.assertEqual(out, {})
         finally:
-            urllib.request.urlopen = orig
+            ilink._open_without_redirect = orig
 
 
 class DownloadDisallowedUrlTest(unittest.TestCase):
@@ -425,6 +425,11 @@ class UpdateHookHashTest(unittest.TestCase):
 
 
 class SecretsTest(unittest.TestCase):
+    def setUp(self):
+        policy = mock.patch.object(ilink, "_require_current_owner")
+        policy.start()
+        self.addCleanup(policy.stop)
+
     def test_filekey_is_32_hex_from_secrets(self):
         captured = {}
 
@@ -445,20 +450,20 @@ class SecretsTest(unittest.TestCase):
         def fake_api(*args, **kwargs):
             return {"upload_param": "P"}
 
-        orig_open = urllib.request.urlopen
+        orig_open = ilink._open_without_redirect
         orig_api = ilink.api
-        urllib.request.urlopen = fake_urlopen
+        ilink._open_without_redirect = fake_urlopen
         ilink.api = fake_api
         try:
             ilink._upload_media("u1", b"hello", 4, "tok")
         finally:
-            urllib.request.urlopen = orig_open
+            ilink._open_without_redirect = orig_open
             ilink.api = orig_api
         self.assertIn("filekey=", captured["url"])
         filekey = captured["url"].split("filekey=")[1].split("&")[0]
         self.assertRegex(filekey, r"^[0-9a-f]{32}$")
 
-    def test_upload_full_url_non_allowlisted_host_passes(self):
+    def test_upload_full_url_configured_host_passes(self):
         # Issue #19: the server's upload host varies by deployment,
         # so a non-allowlisted https host must still upload —
         # structural validation only (see _validate_upload_url).
@@ -481,14 +486,15 @@ class SecretsTest(unittest.TestCase):
         def fake_api(*args, **kwargs):
             return {"upload_full_url": "https://cdn.example/full"}
 
-        orig_open = urllib.request.urlopen
+        orig_open = ilink._open_without_redirect
         orig_api = ilink.api
-        urllib.request.urlopen = fake_urlopen
+        ilink._open_without_redirect = fake_urlopen
         ilink.api = fake_api
         try:
-            up = ilink._upload_media("u1", b"hello", 4, "tok")
+            with mock.patch.dict(os.environ, {"ILINK_MEDIA_UPLOAD_HOSTS": "cdn.example"}):
+                up = ilink._upload_media("u1", b"hello", 4, "tok")
         finally:
-            urllib.request.urlopen = orig_open
+            ilink._open_without_redirect = orig_open
             ilink.api = orig_api
         self.assertEqual(captured["url"], "https://cdn.example/full")
         self.assertEqual(up["media"]["encrypt_query_param"], "DLPARAM")
@@ -515,12 +521,12 @@ class SecretsTest(unittest.TestCase):
             finally:
                 ilink.api = orig_api
             self.assertNotIn("SECRETQUERY", str(cm.exception))
-            self.assertIn(host, str(cm.exception))
+            self.assertIn("destination policy", str(cm.exception))
 
     def test_validate_upload_url(self):
         self.assertTrue(ilink._validate_upload_url(
             "https://novac2c.cdn.weixin.qq.com/c2c/upload?x=1"))
-        self.assertTrue(ilink._validate_upload_url(
+        self.assertFalse(ilink._validate_upload_url(
             "https://cdn.example/full"))
         self.assertFalse(ilink._validate_upload_url(
             "http://cdn.example/full"))
@@ -553,14 +559,14 @@ class SecretsTest(unittest.TestCase):
         def fake_api(*args, **kwargs):
             return {"upload_full_url": "https://cdn.qpic.cn/full?x=1"}
 
-        orig_open = urllib.request.urlopen
+        orig_open = ilink._open_without_redirect
         orig_api = ilink.api
-        urllib.request.urlopen = fake_urlopen
+        ilink._open_without_redirect = fake_urlopen
         ilink.api = fake_api
         try:
             up = ilink._upload_media("u1", b"hello", 4, "tok")
         finally:
-            urllib.request.urlopen = orig_open
+            ilink._open_without_redirect = orig_open
             ilink.api = orig_api
         self.assertEqual(captured["url"],
                          "https://cdn.qpic.cn/full?x=1")
@@ -583,64 +589,6 @@ class SecretsTest(unittest.TestCase):
                          r"^muse-wechat-[0-9a-f]{32}$")
 
 
-class BindCorruptOwnerTest(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="ilink-fix4sec-bind-")
-        self.state = tempfile.mkdtemp(prefix="ilink-fix4sec-bind-state-")
-        ilink.BRIDGE = self.dir
-        os.environ["ILINK_HOOK_STATE_DIR"] = self.state
-        with open(os.path.join(self.dir, "session.json"), "w") as f:
-            json.dump({"bot_token": "tok", "cursor": "BUF-1"}, f)
-        ilink.SESSION_FILE = os.path.join(self.dir, "session.json")
-        ilink.CONTACTS_FILE = os.path.join(self.dir, "contacts.json")
-        ilink.SEEN_FILE = os.path.join(self.dir, "seen_ids.json")
-        self._orig_api = ilink.api
-        ilink.api = lambda *a, **k: {"msgs": [], "get_updates_buf": "BUF-1"}
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        ilink.api = self._orig_api
-
-    def _run_bind(self, wait_secs=0, force=False):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = ilink.cmd_bind(wait_secs, force=force)
-        return code, buf.getvalue()
-
-    def test_corrupt_owner_refuses_window(self):
-        with open(os.path.join(self.dir, "owner.json"), "w") as f:
-            f.write("{not json")
-        code, out = self._run_bind()
-        self.assertEqual(code, 1)
-        self.assertIn("BIND_OWNER_CONFIG_ERROR", out)
-        self.assertNotIn("BIND_WAITING", out)
-
-    def test_missing_owner_opens_window(self):
-        code, out = self._run_bind()
-        self.assertEqual(code, 3)  # BIND_TIMEOUT: window opened, nobody came
-        self.assertIn("BIND_WAITING:0", out)
-
-    def test_corrupt_owner_with_force_opens_window(self):
-        with open(os.path.join(self.dir, "owner.json"), "w") as f:
-            f.write("{not json")
-        code, out = self._run_bind(force=True)
-        self.assertEqual(code, 3)
-        self.assertIn("BIND_WAITING:0", out)
-
-    def test_corrupt_owner_with_live_claim_resumes(self):
-        with open(os.path.join(self.dir, "owner.json"), "w") as f:
-            f.write("{not json")
-        with open(os.path.join(self.dir, "bind_state.json"), "w") as f:
-            json.dump({"owner_id": "owner1",
-                       "claimed_at": int(time.time()),
-                       "welcome_sent": 0,
-                       "commit": {"cursor": "BUF-1", "ids": []}}, f)
-        with mock.patch.object(ilink, "_deliver_pending_welcome",
-                               return_value=0) as resumed:
-            code, out = self._run_bind()
-        self.assertEqual(code, 0)
-        self.assertNotIn("BIND_OWNER_CONFIG_ERROR", out)
-        resumed.assert_called_once()
 
 
 class LoginRedactionTest(unittest.TestCase):

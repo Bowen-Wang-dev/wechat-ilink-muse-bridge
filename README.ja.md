@@ -31,27 +31,7 @@ Tencent 公式の iLink / ClawBot プロトコル（`ilinkai.weixin.qq.com`）�
 
 ## Muse 内でのクイックデプロイ
 
-Muse に次の一文を送ってください。
-
-```
-Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/gfydfhcf/wechat-ilink-muse-bridge
-```
-
-Muse はリポジトリのルートにある [`AGENTS.md`](AGENTS.md) に従って、すべて自分でデプロイします。
-あなたが WeChat を手に取る必要があるのは、QR コードをスキャンするステップの 1 回だけです。
-
-ログイン後、オーナーを紐付けるために **10 分以内に bot へ最初のメッセージを送る** よう求められます。
-最初の送信者が Owner になり、4 部構成のウェルカムメッセージを受け取ります
-（4 つ目ではリリースリマインダーの購読について尋ねられます）。時間内に誰もメッセージを送らなかった場合は、
-再度リマインドされ、紐付けウィンドウが再び開かれます。
-
-デプロイ後に知っておくと良い日常的なフローが 1 つあります。**新しい送信者の承認** です。
-許可リスト外の人（たとえば、あなた自身の 2 つ目の WeChat アカウント）からのメッセージは無視されますが、
-送信者の id は承認キューである `data/unknown_senders.json` に記録されます。
-その人を許可するには、Muse とのメインチャットでそう伝えるだけです。Muse が保留中の id を
-検出回数とともに一覧表示して確認を求め、承認されたものを `owner.json` に追加します。
-これは次回のポーリングから有効になります。承認はメインチャットからのみ行え、
-WeChat の会話内からは決して行えません。このロックにより、見知らぬ人が言葉巧みに許可リストへ入り込むことを防いでいます。
+このブランチでは Hook-only を最初に使用します。QR ログイン後、短時間有効なペアリングコードを WeChat で送信し、Muse のメインチャットで候補を承認します。権限、通知、導入・削除手順は [運用契約](AGENTS.md) を参照してください。プラットフォームの承認が必要です。以下に残る先着順の登録、自動更新、Hybrid と単体デーモンの記述は上流の設計・オプションを説明しています。
 
 ## 機能
 
@@ -275,12 +255,9 @@ pip install -r requirements.txt
 python3 ilink.py qrcode
 python3 ilink.py login <qrcode-id>     # session saved to data/session.json
 
-# 2. Bind the owner (required): open the 10-minute binding window, then
-#    send the bot any message. The first sender becomes the Owner and
-#    gets a four-part welcome confirming the binding (the fourth asks
-#    about subscribing to release reminders); on BIND_TIMEOUT
-#    just run the command again to reopen the window.
+# 2. Send the pairing code in WeChat, then confirm the candidate from the main chat.
 python3 ilink.py bind
+python3 ilink.py bind-confirm <claim-id>
 
 # 3. Start long polling (--echo is a demo handler: parrots everything back)
 python3 daemon.py --echo
@@ -312,14 +289,16 @@ Docker がありません。）セッションとメディアは `./data` ボリ
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
 docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # message the bot within 10 min to bind the owner
+docker compose run --rm bot python3 ilink.py bind
+docker compose run --rm bot python3 ilink.py bind-confirm <claim-id>
 docker compose up -d                                       # --echo by default
 ```
 
 コマンドのチートシート：
 
 ```bash
-python3 ilink.py bind                                   # bind the owner (10-min window, first sender wins)
+python3 ilink.py bind                                   # print a short-lived pairing code
+python3 ilink.py bind-confirm <claim-id>                # confirm from the trusted operator session
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
 python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)
@@ -340,7 +319,7 @@ python3 ilink.py stats                                 # offline snapshot (no se
 python3 ilink.py preflight                             # pre-login environment check
 python3 ilink.py rotate-chatlog                        # archive past-month chatlog lines
 python3 ilink.py prune-media [--dry-run]               # media retention cleanup (default 30 days + 500MB)
-python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
+python3 ilink.py smoke-test                             # readiness probe, sending opt-in
 ```
 
 データディレクトリのデフォルトは `./data/` で、
@@ -445,22 +424,7 @@ API を呼び出す前にテキストを検証するようになり、空のテ�
 
 ## セキュリティに関する注意
 
-`data/session.json` は **ログイン認証情報** であり、パスワードと同等です。
-ローカルに保管してください。すでに `.gitignore` に入っていますが、**決してコミットしたり共有したりしないでください**。
-チャットログと連絡先キャッシュも同様です。
-
-**Owner 許可リスト（コードで強制）**：`data/owner.json` の `owner_ids`
-が、bot を起こせる唯一の送信者の集合です（`owner_id` がプライマリー
-です）。注意：1 つのブリッジは一度に 1 つの WeChat アカウントにしか
-接続できません。`owner_ids` に複数アカウントを書いても 2 つ目は
-オンラインになりません。2 つ目でスキャンすると 1 つ目が切断されます。
-複数アカウントはそれぞれ別インスタンスで。それ以外の人のメッセージは
-ポーリング時に破棄されます。キューに入ることも、エージェントを起こすことも、
-連絡先キャッシュに書き込まれることも、メディアがダウンロードされることもありません。送信者の id は
-手動承認のために `data/unknown_senders.json` に記録されるだけです。
-`owner.json` がまったくない場合は **全員が拒否されます**。まずクイック
-スタートのステップ 2（`bind`）を完了してください。紐付けウィンドウはセットアップ時の
-10 分間だけのものです。無人のまま開けっ放しにしないでください。
+ログイン情報、QR コード、メッセージキュー、連絡先、メディアは Git 管理外の非公開ディレクトリに保存します。登録には短時間有効なコードとメインチャットの承認が必要です。受信・キュー取得・送信の各段階で現在の Owner を確認します。送信するファイルは専用の outbox に置いてください。運用手順と承認条件は [運用契約](AGENTS.md) を参照してください。
 
 ## 謝辞
 

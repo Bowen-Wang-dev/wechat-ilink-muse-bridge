@@ -65,12 +65,12 @@ class FakeResp:
 
 class HttpRangeTest(unittest.TestCase):
     def setUp(self):
-        self._orig_urlopen = urllib.request.urlopen
-        self.addCleanup(setattr, urllib.request, "urlopen",
+        self._orig_urlopen = ilink._open_media_download
+        self.addCleanup(setattr, ilink, "_open_media_download",
                         self._orig_urlopen)
 
     def install(self, resp):
-        urllib.request.urlopen = lambda req, timeout=None: resp
+        ilink._open_media_download = lambda req, timeout=None: resp
 
     def test_chunked_read_stops_at_limit(self):
         # 10 x 64KiB available, limit 100KiB: the read must abort

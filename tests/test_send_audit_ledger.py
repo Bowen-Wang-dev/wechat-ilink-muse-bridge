@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -65,6 +66,9 @@ def _audit_lines():
 
 class AuditTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_send_success_audited(self):
@@ -151,6 +155,9 @@ class AuditTest(unittest.TestCase):
 
 class LedgerTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_same_key_second_call_suppressed(self):
@@ -230,7 +237,7 @@ class LedgerTest(unittest.TestCase):
                               "encrypt_type": 1},
                     "cipher_size": 10, "md5": "m", "rawsize": 3}
 
-        path = os.path.join(DATA_DIR, "pic.jpg")
+        path = os.path.join(ilink._outbox_dir(create=True), "pic.jpg")
         with open(path, "wb") as f:
             f.write(b"\xff\xd8\xff\xe0fake-jpeg")
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})

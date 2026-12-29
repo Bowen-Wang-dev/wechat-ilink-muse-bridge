@@ -3,11 +3,14 @@
 
 Usage:
   ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
-  ilink.py status <qrcode>     # poll scan status once (JSON)
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
-  ilink.py bind [seconds] [--force]  # one 10-min owner-binding window (first sender wins + welcome)
-                               # --force only: open the window even when owner.json exists but is corrupt
-                               # (default refuses with BIND_OWNER_CONFIG_ERROR; inspect/restore first)
+  ilink.py bind [seconds]      # print a short-lived challenge, then wait for a candidate
+  ilink.py bind-confirm <claim> # operator confirms a pending pairing
+  ilink.py revoke-owner <id>   # operator revokes the recipient
+  ilink.py claim               # claim an authorized pending batch
+  ilink.py reply <claim> - --key <id>  # reply without a context token in argv
+  ilink.py grant-push <owner> <task-id> # authorize a scheduled notification
+  ilink.py revoke-push <task-id> # remove a scheduled notification grant
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
   ilink.py daemon [--state-dir DIR] [--once]
@@ -17,7 +20,7 @@ Usage:
                                # keeps wake/alert/self-check (see AGENTS.md).
                                # --once runs a single round (smoke tests).
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
-  ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
+  ilink.py proactive <to> <text> --task <id> --key <id> # authorized scheduled notification
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
   ilink.py warm-typing  # refresh cached typing tickets (no indicator shown)
   ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
@@ -27,7 +30,7 @@ Usage:
   ilink.py proactive-image <to> <path>    # proactive image via cached ctx
   ilink.py proactive-file <to> <path>     # proactive file via cached ctx
   ilink.py health [--offline]  # self-check: auth, queue, last poll (exit 0 ok / 1 warn / 2 bad)
-  ilink.py smoke-test [--no-send] [--to <owner>]  # end-to-end chain check: login probe, receive readiness, real text+image to owner, ledger (exit 0 ok / 1 fail / 2 warn: probe skipped, chain unproven)
+  ilink.py smoke-test [--no-send | --send --to <owner>]  # end-to-end chain check: login probe, receive readiness, real text+image to owner, ledger (exit 0 ok / 1 fail / 2 warn: probe skipped, chain unproven)
   ilink.py watchdog [--max-age-mins N]  # dead-man's switch: hook heartbeat freshness (exit 0 fresh/recovered/disabled, 1 stale)
   ilink.py rotate-chatlog  # archive past-month chatlog.md lines into chatlog-YYYY-MM.md (exit 0)
   ilink.py rollback [--hook-dir <dir>]  # restore ilink.py (+ hook scripts) from newest .bak-* backup (exit 0 ok / 1 fail)
@@ -56,8 +59,11 @@ Usage:
 import base64
 from collections import Counter
 import contextlib
+import contextvars
 from datetime import datetime
 import functools
+import hashlib
+import hmac
 import inspect
 import io
 import ipaddress
@@ -67,6 +73,7 @@ import random
 import re
 import secrets
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -261,7 +268,10 @@ def _validate_media_url(url, allowed_hosts=_MEDIA_URL_HOSTS):
     host = (parsed.hostname or "").lower()
     if not host or _is_ip_literal(host):
         return False
-    if parsed.port is not None and parsed.port != 443:
+    try:
+        if parsed.port not in (None, 443):
+            return False
+    except ValueError:
         return False
     if os.environ.get(_MEDIA_URL_ALLOW_LOOPBACK_ENV) == "1" and host in (
             "127.0.0.1", "::1", "localhost"):
@@ -273,20 +283,32 @@ def _validate_media_url(url, allowed_hosts=_MEDIA_URL_HOSTS):
 
 
 def _validate_upload_url(url):
-    """Structural validation for the getuploadurl upload_full_url
-    (issue #19). The URL comes from the authenticated iLink server
-    over TLS, and its host varies by deployment (this deployment
-    gets novac2c.cdn.weixin.qq.com; the #19 reporter gets another
-    CDN host), so a host allowlist breaks legitimate uploads — and
-    the server no longer returns upload_param either, so there is no
-    constructed-URL fallback to fall back on. Only the structural
-    checks apply: https, no userinfo, no IP literal, no non-443
-    port. The POST body is ciphertext encrypted with a key that
-    never goes to the upload host, so a redirected upload cannot
-    leak plaintext. Download URLs from message content keep the
-    full host allowlist (_validate_media_url) — those are
-    attacker-controllable, this one is not."""
-    return _validate_media_url(url, allowed_hosts=None)
+    """Allow Tencent CDN hosts and explicitly approved deployment hosts."""
+    from urllib.parse import urlparse
+    if not _validate_media_url(url, allowed_hosts=None):
+        return False
+    if _validate_media_url(url):
+        return True
+    approved = {host.strip().lower()
+                for host in os.environ.get("ILINK_MEDIA_UPLOAD_HOSTS", "").split(",")}
+    return urlparse(url).hostname in approved
+
+
+class _MediaRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _validate_media_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_media_download(req, timeout):
+    if not _validate_media_url(req.full_url):
+        raise ValueError("disallowed media destination")
+    return urllib.request.build_opener(_MediaRedirectHandler()).open(req, timeout=timeout)
+
+
+def _open_without_redirect(req, timeout):
+    return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
 
 
 def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
@@ -317,26 +339,7 @@ def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
     req = urllib.request.Request(url, headers=req_headers)
     if total_timeout is None:
         total_timeout = MEDIA_DOWNLOAD_TOTAL_TIMEOUT_SECS
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        # Redirects: urllib follows them silently, and a custom
-        # opener (per-hop re-validation) would bypass the urlopen
-        # seam the tests mock. So the entry points validate the
-        # requested URL (see _validate_media_url), and here the
-        # FINAL URL — wherever redirects landed — is re-checked
-        # before any body byte is accepted. A redirect chain that
-        # passes through a disallowed host still issues that one
-        # request, but its body is never accepted or decrypted;
-        # fully per-hop validation is a known remaining gap.
-        final_url = None
-        geturl = getattr(r, "geturl", None)
-        if callable(geturl):
-            try:
-                final_url = geturl()
-            except Exception:
-                final_url = None
-        if final_url and final_url != url and not _validate_media_url(final_url):
-            raise urllib.error.URLError(
-                f"redirect to disallowed URL: {final_url[:120]}")
+    with _open_media_download(req, timeout=timeout) as r:
         status = r.status
         total = None
         cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
@@ -676,45 +679,18 @@ def _resolve_fetch_batch(state_dir):
 
 @contextlib.contextmanager
 def _fetch_media_lock(path):
-    """Inter-process flock for one fetch-media read-modify-write of a
-    batch file (review 2026-12-15, M-33): the daemon (in-process,
-    after landing) and the hook (after commit) can otherwise run
-    fetch-media on the same batch at once — one side's `ready` write
-    is then overwritten by the other's stale `retry_wait` snapshot
-    and the downloaded file becomes an orphan. Same shape as the
-    quote-cache lock: the lock file sits next to the batch
-    (`ilink-fetch-media.lock` in the batch's directory), 0600,
-    blocking flock; a lock failure degrades to unlocked with a
-    warning rather than failing the fetch. The lock is held for the
-    whole read -> download -> atomic-replace cycle, so the
-    inode+mtime check below stays a second line of defence, not the
-    only one. Whether production ever actually interleaved two
-    fetchers is unconfirmed (report section 6 item 10) — this closes
-    the hole regardless."""
+    """Serialize claim, finish, recovery and media updates in the state directory."""
     lock_path = os.path.join(os.path.dirname(os.path.abspath(path)),
                              "ilink-fetch-media.lock")
-    fd = None
-    if fcntl is not None:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except Exception as e:
-            print(f"WARNING: fetch-media lock unavailable for {path}: "
-                  f"{e}; proceeding unlocked", file=sys.stderr, flush=True)
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            fd = None
+    if fcntl is None:
+        raise OSError("queue locking is unavailable")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        if not _flock_with_timeout(fd):
+            raise TimeoutError("queue lock is busy")
         yield
     finally:
-        if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+        os.close(fd)
 
 
 def _fetch_media_file(path, heartbeat=None, should_stop=None):
@@ -773,6 +749,9 @@ def _fetch_media_file_locked(path, heartbeat=None, should_stop=None):
     changed = False
     now = int(time.time())
     for entry in msgs:
+        if (isinstance(entry, dict) and "owner_epoch" in entry
+                and not _authorized_entries([entry])):
+            continue
         # Fix4 L-09: check the daemon stop flag before each item —
         # a SIGTERM must not wait out a multi-item download queue
         # (one item alone can already block up to 4 x 60s).
@@ -1213,7 +1192,7 @@ def _load_version_notify():
     return data
 
 
-def _fsync_dir(dirpath):
+def _fsync_dir(dirpath, *, required=False):
     """Best-effort fsync of a directory (persists the rename itself):
     a power loss after os.replace must not lose the new name. Ignores
     failures — on filesystems without directory fsync this degrades
@@ -1221,16 +1200,19 @@ def _fsync_dir(dirpath):
     try:
         fd = os.open(dirpath, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:
+        if required:
+            raise
         return
     try:
         os.fsync(fd)
     except OSError:
-        pass
+        if required:
+            raise
     finally:
         os.close(fd)
 
 
-def _atomic_write(path, writer, mode=0o600):
+def _atomic_write(path, writer, mode=0o600, *, durable=False):
     """Atomically replace path with writer(f) output.
 
     The tmp name carries pid + thread id: two writers used to share
@@ -1272,7 +1254,11 @@ def _atomic_write(path, writer, mode=0o600):
         if mode is not None and mode != 0o600:
             os.chmod(tmp, mode)
         os.replace(tmp, path)
-        _fsync_dir(os.path.dirname(path) or ".")
+        directory = os.path.dirname(path) or "."
+        if durable:
+            _fsync_dir(directory, required=True)
+        else:
+            _fsync_dir(directory)
     except Exception:
         # L-23: a failed write (disk full, fsync error) used to
         # leave the *.tmp-<pid>-<tid> file behind; unlink it so a
@@ -1497,7 +1483,7 @@ def _do_version_notify(tag, rel):
     if not subscribed:
         print("NO_SUBSCRIBERS")
         return 0  # nobody to notify: quiet success, not a cron failure
-    pending = [o for o in subscribed if notified.get(o) != tag]
+    pending = [o for o in subscribed if notified.get(o) != tag and _owner_allowed(o)]
     if not pending:
         return 0  # everyone already notified for this tag: quiet success
     contacts = load_contacts()
@@ -1671,13 +1657,14 @@ def cmd_update_offer_check(owner_id=None):
         _clear_update_offer()
         print("UPDATE_OFFER:corrupt")
         return 1
-    if int(time.time()) - offered_at > UPDATE_OFFER_TTL:
+    if not 0 <= int(time.time()) - offered_at <= UPDATE_OFFER_TTL:
         _clear_update_offer()
         print(f"UPDATE_OFFER:expired:{tag}")
         return 1
     if owner_id is not None:
         owners = marker.get("owners") or []
-        if owner_id not in owners:
+        if (not isinstance(owners, list) or any(not isinstance(o, str) for o in owners)
+                or owner_id not in owners or not _owner_allowed(owner_id)):
             print("UPDATE_OFFER:owner_mismatch")
             return 1
     print(f"UPDATE_OFFER_OK:{tag}")
@@ -2556,7 +2543,8 @@ def _quote_media_descriptor(t, item):
     if t == 2:
         return "[图片]"
     if t == 4:
-        name = (item.get("file_item") or {}).get("file_name", "")
+        file_item = item.get("file_item")
+        name = file_item.get("file_name") if isinstance(file_item, dict) else None
         return f"[文件：{name}]" if name else "[文件]"
     if t == 5:
         return "[视频]"
@@ -2574,7 +2562,9 @@ def _quote_resolve(loaded, pending_entries, pending_svr, ref_msg):
     partly readable without any cache hit."""
     if not isinstance(ref_msg, dict):
         return None, None
-    ref_item = ref_msg.get("message_item") or {}
+    ref_item = ref_msg.get("message_item")
+    if not isinstance(ref_item, dict):
+        ref_item = {}
     target = ref_item.get("msg_id") or ref_msg.get("msg_id")
     if not target and ref_msg.get("svr_id"):
         svr = str(ref_msg["svr_id"])
@@ -2585,7 +2575,9 @@ def _quote_resolve(loaded, pending_entries, pending_svr, ref_msg):
         entry = (pending_entries or {}).get(str(target)) or \
             (loaded.get("by_id") or {}).get(str(target))
     fragment = None
-    partial = ref_msg.get("partial_text") or {}
+    partial = ref_msg.get("partial_text")
+    if not isinstance(partial, dict):
+        partial = {}
     start, end = partial.get("start"), partial.get("end")
     if start or end:
         fragment = {"start": start, "end": end}
@@ -2637,6 +2629,9 @@ def filter_seen(raw_msgs):
     seen_set = set(load_seen())
     kept, new_ids = [], []
     for m in raw_msgs:
+        if not isinstance(m, dict):
+            print("POLL_ITEM_INVALID: expected message object", file=sys.stderr)
+            continue
         mid = m.get("message_id")
         if mid is not None:
             mid = str(mid)
@@ -2684,31 +2679,50 @@ class OwnerConfigError(Exception):
     round 3)."""
 
 
-def load_owner_ids():
-    """The owner allowlist: owner.json's `owner_ids` (several accounts of
-    the same human are fine), falling back to the legacy single
-    `owner_id`. A missing/empty owner.json yields an EMPTY set and poll
-    then denies everyone — deny-by-default is deliberate: the bot holds
-    the owner's memories and tools, so an unconfigured bridge must fail
-    closed, not open. A present-but-unreadable file raises
-    OwnerConfigError instead: callers on the poll/commit path fail
-    closed on it (no cursor advance), while recovery paths (re-bind)
-    may treat it as unbound."""
+def _load_owner_config():
     try:
-        with open(os.path.join(BRIDGE, "owner.json")) as f:
+        with open(_owner_path()) as f:
             data = json.load(f)
     except FileNotFoundError:
-        return set()
+        return {"owner_ids": [], "epochs": {}}
     except (OSError, ValueError) as e:
-        raise OwnerConfigError(f"owner.json unreadable: {e}")
+        raise OwnerConfigError("owner.json unreadable") from e
     if not isinstance(data, dict):
         raise OwnerConfigError("owner.json must be an object")
-    ids = data.get("owner_ids") or []
-    if not isinstance(ids, list):
-        raise OwnerConfigError("owner.json owner_ids must be a list")
-    if data.get("owner_id"):
-        ids.append(data["owner_id"])
-    return {str(i) for i in ids if i}
+    ids = data.get("owner_ids", [])
+    primary = data.get("owner_id")
+    epochs = data.get("epochs", {})
+    if (not isinstance(ids, list)
+            or any(not isinstance(item, str) or not item for item in ids)
+            or (primary is not None and (not isinstance(primary, str) or not primary))
+            or not isinstance(epochs, dict)
+            or any(type(epoch) is not int or epoch < 0 for epoch in epochs.values())):
+        raise OwnerConfigError("owner.json has invalid identities or epochs")
+    data["owner_ids"] = list(dict.fromkeys(([primary] if primary else []) + ids))
+    data["epochs"] = epochs
+    return data
+
+
+def load_owner_ids():
+    return set(_load_owner_config()["owner_ids"])
+
+
+def _owner_allowed(owner_id):
+    try:
+        return isinstance(owner_id, str) and owner_id in load_owner_ids()
+    except OwnerConfigError:
+        return False
+
+
+def _authorized_entries(entries):
+    state = _load_owner_config()
+    owners = state["owner_ids"]
+    epochs = state["epochs"]
+    return [entry for entry in entries
+            if isinstance(entry, dict)
+            and isinstance(entry.get("from_user_id"), str)
+            and entry["from_user_id"] in owners
+            and entry.get("owner_epoch", 0) == epochs.get(entry["from_user_id"], 0)]
 
 
 def _owner_ids_lenient():
@@ -2751,44 +2765,12 @@ def note_unknown_sender(from_id):
     _atomic_write(path, lambda f: json.dump(book, f))
 
 
-# --- First-owner binding ----------------------------------------------------
-# Binding is a dedicated setup command, NOT part of normal polling: regular
-# poll stays deny-by-default forever. After QR login the deployer runs
-# `ilink.py bind`, which opens ONE bounded window (default 600s). The first
-# account to message the bot inside that window becomes the owner and gets
-# the four-part welcome below. If the window lapses, bind exits with
-# BIND_TIMEOUT (exit 3) so the deploying agent can remind the human and run
-# bind again — an unattended, indefinitely open "first come wins" mode
-# would let a stranger seize a bridge whose owner file was lost.
-BIND_DEFAULT_SECONDS = 600
-BIND_CLAIM_MAX_AGE_SECS = 24 * 3600  # a claim older than this is stale:
-# a re-run after a day resumes nothing — the deployer opens a fresh
-# window instead of adopting a day-old first sender.
-WELCOME_MESSAGES = [
-    "欢迎使用 WeChat iLink Muse Bridge！",
-    "绑定成功，当前微信账号已设为 Owner。今后只有 Owner 以及你手动批准的账号可以与我聊天。",
-    "现在可以直接给我发送消息了。",
-    "顺便问一句：要不要订阅本项目的更新提醒？有新版时我会在微信上告诉你。回复「订阅」就开通，随时回「取消订阅」就能关。",
-]
-
+# --- Pairing and owner administration ---------------------------------------
+BIND_DEFAULT_SECONDS = 300
+BIND_MAX_ATTEMPTS = 12
 
 def _owner_path():
     return os.path.join(BRIDGE, "owner.json")
-
-
-def _owner_file_corrupt():
-    """True when owner.json exists but cannot be parsed as a valid
-    owner config (M-05). A missing file is the deliberate unbound
-    state and returns False. Used by bind: a corrupt allowlist must
-    never be silently treated as 'unbound' and handed to the first
-    sender in a fresh window."""
-    if not os.path.exists(_owner_path()):
-        return False
-    try:
-        load_owner_ids()
-    except OwnerConfigError:
-        return True
-    return False
 
 
 def _bind_state_path():
@@ -2801,11 +2783,6 @@ def _bind_lock_path():
 
 def _save_json_atomic(path, data):
     _atomic_write(path, lambda f: json.dump(data, f, ensure_ascii=False))
-
-
-def save_owner(owner_id):
-    _save_json_atomic(_owner_path(),
-                      {"owner_id": owner_id, "owner_ids": [owner_id]})
 
 
 def load_bind_state():
@@ -2898,128 +2875,6 @@ def _release_bind_lock(lock):
         pass
 
 
-def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
-    """Send one welcome bubble. Network failures retry once with the SAME
-    client_id (same rule as cmd_send); application failures do not retry.
-    Every attempt is audited like any other send (issue #23: the welcome
-    path used to leave no audit row, so a failed bubble was invisible —
-    the reporter could only see BIND_WELCOME_FAILED with no detail).
-    Network exceptions are audited per attempt, like
-    _send_with_network_retry does for the four send commands."""
-    for attempt in (1, 2):
-        try:
-            t0 = time.time()
-            data = _send_raw(to_user_id, context_token, text, token,
-                             client_id=client_id)
-        except Exception as e:
-            _audit_send("send", to_user_id, client_id, "exception",
-                        error=type(e).__name__, attempt=attempt)
-            if attempt == 1:
-                time.sleep(1)
-                continue
-            print(f"BIND_SEND_ERROR:{e}", file=sys.stderr, flush=True)
-            return False, None
-        outcome = _classify_send_response(data, require_message_id=True)
-        _audit_send("send", to_user_id, client_id, outcome,
-                    elapsed_ms=int((time.time() - t0) * 1000),
-                    attempt=attempt)
-        if outcome == "ok":
-            # The server accepted the bubble: clear the stale marker
-            # here (round 4, L-07) — the caller must not have to.
-            _clear_token_stale()
-            return True, 0
-        if outcome == "token_expired":
-            return False, -14
-        return False, data.get("code", 0) if isinstance(data, dict) else 0
-    return False, None
-
-
-def _deliver_pending_welcome(token):
-    """Send any unsent welcome bubbles for a claimed owner, then commit the
-    binding batch. Progress is persisted after every bubble, so re-running
-    bind after a crash resumes where it stopped instead of re-binding or
-    re-sending from scratch."""
-    state = load_bind_state()
-    owner_id = state.get("owner_id")
-    if not owner_id:
-        print("BIND_STATE_INVALID")
-        return 1
-    ctx = state.get("context_token")
-    if not ctx:
-        print("BIND_NO_CONTEXT_TOKEN")
-        return 1
-    claim = str(state.get("claim_id") or state.get("claimed_at") or "bind")
-    sent = int(state.get("welcome_sent") or 0)
-    while sent < len(WELCOME_MESSAGES):
-        client_id = f"muse-wechat-bind-{claim}-{sent}"
-        # Welcome bubbles are recorded in the send ledger (round 4,
-        # M-14), keyed deterministically like their client_id: a
-        # re-run after a crash skips bubbles the ledger already
-        # shows as sent instead of relying only on bind_state.
-        wkey = f"welcome:{claim}:{sent}"
-        try:
-            if _check_send_ledger(wkey) is not None:
-                sent += 1
-                state["welcome_sent"] = sent
-                save_bind_state(state)
-                continue
-        except LedgerCorrupt:
-            # A corrupt ledger must not block the welcome itself:
-            # the client_id is deterministic, so a re-send is
-            # deduped by the server; the ledger just loses the
-            # audit trail for this bubble.
-            pass
-        ok, code = _send_welcome_segment(owner_id, ctx,
-                                         WELCOME_MESSAGES[sent], token,
-                                         client_id)
-        if code == -14:
-            # Same 1-hour stale window as the send commands (round
-            # 4, L-07): a -14 inside the window is TOKEN_STALE, not
-            # a hard TOKEN_EXPIRED.
-            return _report_token_status()
-        if not ok:
-            print(f"BIND_WELCOME_FAILED:{sent + 1}")
-            return 1
-        try:
-            _mark_send_ledger_sent(wkey, client_id, to=owner_id,
-                                   kind="welcome",
-                                   text_hash=_send_text_hash(
-                                       WELCOME_MESSAGES[sent]))
-        except Exception as e:
-            # Ledger is an audit trail here, not the progress record
-            # (bind_state already tracks welcome_sent): warn and
-            # continue rather than failing the bind over it.
-            _audit_send("send", owner_id, client_id, "ledger_error",
-                        error=type(e).__name__)
-            print(f"BIND_WELCOME_LEDGER_WARN:{type(e).__name__}",
-                  file=sys.stderr, flush=True)
-        sent += 1
-        state["welcome_sent"] = sent
-        save_bind_state(state)
-    commit = state.get("commit") or {}
-    # Seen first, cursor second (same rule as _commit_payload): if the
-    # seen ids cannot be recorded, the batch must NOT be committed —
-    # the binding message would otherwise be lost without its id being
-    # recorded. The claim state is left in place so a re-run resumes
-    # and retries the commit instead of re-binding.
-    if not mark_seen(commit.get("ids") or []):
-        print("BIND_COMMIT_FAILED:seen")
-        return 1
-    if commit.get("cursor") and _json_file_readable(SESSION_FILE):
-        s = load_session()
-        s["cursor"] = commit["cursor"]
-        save_session(s)
-    # The welcome is fully delivered: open the 24h subscribe-question
-    # window. The worker interprets an affirmative owner reply inside
-    # the window as opting in (see the worker contract in AGENTS.md);
-    # the marker is inert after expiry and is cleared by any
-    # subscribe/unsubscribe decision.
-    _write_subscribe_ask(owner_id)
-    clear_bind_state()
-    print(f"BIND_OK:{owner_id}")
-    return 0
-
-
 def _acquire_bind_driver_lock(state_dir, timeout=120):
     """Driver lock for a bind window (shared ilink-driver.lock).
 
@@ -3035,8 +2890,9 @@ def _acquire_bind_driver_lock(state_dir, timeout=120):
     (fail-closed: bind must not poll without the lock)."""
     if fcntl is None:
         raise OSError("fcntl unavailable on this platform")
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
     path = os.path.join(state_dir, "ilink-driver.lock")
-    f = open(path, "w")
+    f = open(path, "a")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return f
@@ -3059,186 +2915,269 @@ def _acquire_bind_driver_lock(state_dir, timeout=120):
     return _daemon_acquire_driver_lock(state_dir, timeout=timeout)
 
 
-def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
-    """Open one owner-binding window and wait for the first message.
+def _session_identity(session):
+    token = session.get("bot_token")
+    return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
 
-    Binding is the ONLY poller while it runs: it holds the shared
-    driver lock (ilink-driver.lock) for the whole window, so neither
-    the hook nor the daemon can consume the binding message first and
-    turn it away as a stranger's. When a resident daemon holds the
-    lock, bind refuses fast (BIND_DRIVER_RUNNING) — stop the daemon
-    first, then re-run bind and send a fresh message.
 
-    M-05: a corrupt owner.json is NOT 'unbound'. Opening a fresh
-    window while the allowlist is unreadable would let the first
-    sender seize the bridge, so bind refuses with
-    BIND_OWNER_CONFIG_ERROR unless the operator passes --force after
-    inspecting the file. Resuming a live claim (crash between the
-    claim write and owner.json) is still allowed: the claim, not a
-    fresh window, decides the owner there.
+def _current_pairing(state, session):
+    now = time.time()
+    expires = state.get("expires")
+    return (state.get("kind") == "pairing-v1"
+            and isinstance(state.get("owner_id"), str) and bool(state["owner_id"])
+            and isinstance(state.get("claim_id"), str) and bool(state["claim_id"])
+            and _session_identity(session) is not None
+            and state.get("session") == _session_identity(session)
+            and type(expires) in (int, float)
+            and now < expires <= now + BIND_DEFAULT_SECONDS)
 
-    Binding state machine (bind_state.json is the source of truth):
-    the claim is written FIRST, owner.json second. A crash between
-    the two leaves a claim naming an owner with no owner.json yet; a
-    re-run finishes the claim instead of dropping it. A crash after
-    owner.json leaves claim + owner; a re-run resumes the welcome.
-    Claims older than BIND_CLAIM_MAX_AGE_SECS are stale and cleared.
-    The binding batch is committed (seen first, cursor second) only
-    after the welcome completes.
 
-    Exit codes: 0 bound (or already bound), 1 error / welcome pending,
-    2 token expired, 3 window timed out (remind the human, run again),
-    4 another bind window is already open,
-    5 a driver already holds the polling lock.
-    """
-    owners = _owner_ids_lenient()
-    if owners and not load_bind_state():
-        primary = sorted(owners)[0]
-        print(f"ALREADY_BOUND:{primary}")
-        return 0
+def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
+    """Accept a one-time code during a bounded poll, then await local confirmation."""
     lock = _acquire_bind_lock()
     if lock is None:
         print("BIND_IN_PROGRESS")
         return 4
     driver_lock = None
     try:
-        # Re-check under the lock: another window may have just finished.
-        owners = _owner_ids_lenient()
-        state = load_bind_state()
-        s = load_session()
-        token = s.get("bot_token")
+        if load_owner_ids():
+            print("ALREADY_BOUND")
+            return 1
+        session = load_session()
+        token = session.get("bot_token")
         if not token:
             print("NO_TOKEN")
             return 1
-        # Become the only poller BEFORE resuming a claim or opening a
-        # window: both paths commit a cursor, and a concurrent driver
-        # could consume the binding batch first.
-        try:
-            driver_lock = _acquire_bind_driver_lock(_daemon_state_dir())
-        except OSError as e:
-            print(f"BIND_DRIVER_LOCK_ERROR:{e}")
-            return 1
-        if driver_lock is None:
-            print("BIND_DRIVER_RUNNING:stop the driver first "
-                  "(systemctl stop ilink-daemon), then re-run bind "
-                  "and send a fresh message")
-            return 5
-        if state and state.get("owner_id"):
-            # A claim exists: resume it. The claim may predate
-            # owner.json (crash between the two writes) or follow it
-            # (crash during/after the welcome) — either way the claim
-            # is the source of truth; finish it instead of dropping it.
-            claimed_at = int(state.get("claimed_at") or 0)
-            if claimed_at and (time.time() - claimed_at
-                               > BIND_CLAIM_MAX_AGE_SECS):
-                clear_bind_state()  # stale claim: open a fresh window
-            else:
-                if state["owner_id"] not in owners:
-                    save_owner(state["owner_id"])
-                return _deliver_pending_welcome(token)
-        if owners:
-            clear_bind_state()
-            print(f"ALREADY_BOUND:{sorted(owners)[0]}")
+        state = load_bind_state()
+        if _current_pairing(state, session):
+            print(f"BIND_PENDING:{state['owner_id']}:{state['claim_id']}")
             return 0
+        driver_lock = _acquire_bind_driver_lock(_daemon_state_dir())
+        if driver_lock is None:
+            print("BIND_DRIVER_RUNNING")
+            return 5
 
-        # M-05: no live claim and no readable owner list — if the
-        # file exists but is corrupt, refuse to open a fresh window:
-        # the first sender in it would become owner. The operator
-        # must inspect/restore owner.json first, or pass --force
-        # explicitly (having accepted that the old allowlist is gone).
-        if _owner_file_corrupt() and not force:
-            print("BIND_OWNER_CONFIG_ERROR: owner.json exists but is "
-                  "unreadable; inspect or restore it first, or "
-                  "re-run with --force", flush=True)
-            return 1
-        wait_secs = max(0, int(wait_secs))
-        print(f"BIND_WAITING:{wait_secs}", flush=True)
-        deadline = time.time() + wait_secs
-        buf = s.get("cursor", "")
-        while time.time() < deadline:
+        wait = min(max(0, wait_secs), BIND_DEFAULT_SECONDS)
+        deadline = time.monotonic() + wait
+        challenge = f"PAIR {secrets.token_hex(16)}"
+        print(f"BIND_CODE:{challenge}", flush=True)
+        attempts = 0
+        cursor = session.get("cursor", "")
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
             try:
                 data = api("POST", "ilink/bot/getupdates",
-                           {"get_updates_buf": buf,
+                           {"get_updates_buf": cursor,
                             "base_info": {"channel_version": CHANNEL_VERSION}},
-                           token=token, timeout=40)
-            except Exception as e:
-                print(f"BIND_ERROR:{e}", file=sys.stderr, flush=True)
-                time.sleep(min(2, max(0, deadline - time.time())))
+                           token=token, timeout=min(40, max(1, remaining)))
+            except (OSError, ValueError):
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
                 continue
+            if time.monotonic() >= deadline:
+                break
             if data.get("code") == -14:
                 print("TOKEN_EXPIRED")
                 return 2
-            new_buf = data.get("get_updates_buf") or buf
-            fresh, new_ids = filter_seen(data.get("msgs") or [])
-            winner = None
-            winner_ctx = None
-            for m in fresh:
-                if m.get("message_type") != 1:
+            incoming = data.get("msgs", [])
+            if incoming is None:
+                incoming = []
+            if not isinstance(incoming, list):
+                print("BIND_BAD_RESPONSE")
+                return 1
+            fresh, ids = filter_seen(incoming)
+            cursor = data.get("get_updates_buf") or cursor
+            candidate = None
+            for message in fresh:
+                sender = message.get("from_user_id")
+                if message.get("message_type") != 1 or not isinstance(sender, str) or not sender:
                     continue
-                sender = m.get("from_user_id")
-                if not sender:
+                items = message.get("item_list") or []
+                if (not isinstance(items, list) or len(items) != 1
+                        or not isinstance(items[0], dict)
+                        or items[0].get("type") != 1 or items[0].get("ref_msg")):
                     continue
-                if winner is None:
-                    winner = sender
-                    winner_ctx = m.get("context_token")
-                elif sender == winner:
-                    winner_ctx = m.get("context_token") or winner_ctx
-                else:
-                    # Same batch, different sender: too late — the first
-                    # sender wins; this one joins the approval queue.
-                    note_unknown_sender(sender)
-            if winner is None:
-                # Nothing claimable in this batch: commit it and keep
-                # waiting, so the normal driver never replays it later.
-                # Seen first, cursor second; a failed seen write leaves
-                # the cursor alone so the batch is re-fetched.
-                if new_buf != buf or new_ids:
-                    if mark_seen(new_ids):
-                        if new_buf and _json_file_readable(SESSION_FILE):
-                            s["cursor"] = new_buf
-                            save_session(s)
-                        buf = new_buf
-                    else:
-                        print("BIND_COMMIT_FAILED:seen",
-                              file=sys.stderr, flush=True)
-                continue
-            # Claim first (bind_state), owner second: the claim is the
-            # source of truth — a crash between the two writes is
-            # resumed by the next run instead of losing the welcome.
-            # Once owner.json exists the window is closed to everyone
-            # else, whatever happens next.
-            source_id = next(
-                (str(m.get("message_id")) for m in fresh
-                 if m.get("from_user_id") == winner
-                 and m.get("message_id") is not None),
-                str(int(time.time())))
-            save_bind_state({
-                "owner_id": winner,
-                "context_token": winner_ctx,
-                "claim_id": source_id,
-                "claimed_at": int(time.time()),
-                "welcome_sent": 0,
-                "commit": {"cursor": new_buf, "ids": new_ids},
-            })
-            save_owner(winner)
-            if winner_ctx:
-                # A corrupt contacts file is left alone (the winner's
-                # token refreshes on their next inbound message);
-                # overwriting it would wipe every cached token.
-                # Merge, not replace: the winner may already hold a
-                # cached typing_ticket worth keeping.
-                _contacts_merge({winner: {"context_token": winner_ctx,
-                                          "updated_at": int(time.time())}})
-            return _deliver_pending_welcome(token)
+                text_item = items[0].get("text_item")
+                submitted = text_item.get("text") if isinstance(text_item, dict) else None
+                if not isinstance(submitted, str) or not submitted.startswith("PAIR "):
+                    continue
+                attempts += 1
+                if hmac.compare_digest(submitted.encode(), challenge.encode()):
+                    candidate = message
+                    break
+                if attempts >= BIND_MAX_ATTEMPTS:
+                    break
+            if candidate is not None:
+                state = {"kind": "pairing-v1", "session": _session_identity(session),
+                         "claim_id": secrets.token_hex(16),
+                         "expires": time.time() + BIND_DEFAULT_SECONDS,
+                         "owner_id": candidate["from_user_id"],
+                         "context_token": candidate.get("context_token"),
+                         "commit": {"ids": ids, "cursor": cursor}}
+                save_bind_state(state)
+            ok, detail = _commit_payload({"ids": ids, "cursor": cursor})
+            if not ok:
+                print(detail)
+                return 1
+            if candidate is not None:
+                print(f"BIND_PENDING:{state['owner_id']}:{state['claim_id']}")
+                return 0
+            if attempts >= BIND_MAX_ATTEMPTS:
+                print("BIND_ATTEMPTS_EXHAUSTED")
+                return 1
         print("BIND_TIMEOUT")
         return 3
+    except (OSError, ValueError, OwnerConfigError):
+        print("BIND_STATE_ERROR")
+        return 1
     finally:
         if driver_lock is not None:
-            try:
-                driver_lock.close()
-            except Exception:
-                pass
+            driver_lock.close()
         _release_bind_lock(lock)
+
+
+def cmd_confirm_bind(claim_id):
+    """Commit the operator-approved candidate from a trusted local session."""
+    lock = _acquire_bind_lock()
+    if lock is None:
+        print("BIND_IN_PROGRESS")
+        return 4
+    driver_lock = None
+    try:
+        config = _load_owner_config()
+        state = load_bind_state()
+        session = load_session()
+        owner = state.get("owner_id")
+        if (config["owner_ids"] or not _current_pairing(state, session)
+                or state.get("claim_id") != claim_id or not isinstance(owner, str)
+                or not owner):
+            print("BIND_CONFIRM_DENIED")
+            return 1
+        driver_lock = _acquire_bind_driver_lock(_daemon_state_dir())
+        if driver_lock is None:
+            print("BIND_DRIVER_RUNNING")
+            return 5
+        # Record the pairing message as seen even if bind stopped before
+        # committing. Never write an old pairing cursor over a newer cursor.
+        commit = state.get("commit")
+        if not isinstance(commit, dict):
+            print("BIND_STATE_ERROR")
+            return 1
+        ok, detail = _commit_payload({"ids": commit.get("ids", [])})
+        if not ok:
+            print(detail)
+            return 1
+        if state.get("context_token"):
+            _contacts_merge({owner: {"context_token": state["context_token"],
+                                     "updated_at": int(time.time())}})
+        config["epochs"][owner] = config["epochs"].get(owner, 0) + 1
+        config.update(owner_id=owner, owner_ids=[owner])
+        _save_json_atomic(_owner_path(), config)
+        clear_bind_state()
+        print(f"BIND_OK:{owner}")
+        return 0
+    except (OSError, ValueError, OwnerConfigError):
+        print("BIND_STATE_ERROR")
+        return 1
+    finally:
+        if driver_lock is not None:
+            driver_lock.close()
+        _release_bind_lock(lock)
+
+
+def cmd_revoke_owner(owner):
+    lock = _acquire_bind_lock()
+    if lock is None:
+        print("OWNER_ADMIN_BUSY")
+        return 4
+    try:
+        config = _load_owner_config()
+        if owner not in config["owner_ids"]:
+            print("OWNER_NOT_FOUND")
+            return 1
+        config["owner_ids"].remove(owner)
+        config["owner_id"] = next(iter(config["owner_ids"]), None)
+        config["epochs"][owner] = config["epochs"].get(owner, 0) + 1
+        grants = config.get("push_grants")
+        if isinstance(grants, dict):
+            config["push_grants"] = {
+                task: grant for task, grant in grants.items()
+                if isinstance(grant, dict) and grant.get("owner") != owner
+            }
+        _save_json_atomic(_owner_path(), config)
+        clear_bind_state()
+        with _contacts_lock():
+            contacts = load_contacts()
+            if owner in contacts:
+                del contacts[owner]
+                save_contacts(contacts)
+        print("OWNER_REVOKED")
+        return 0
+    except (OSError, ValueError, OwnerConfigError):
+        print("OWNER_REVOKE_STATE_ERROR")
+        return 1
+    finally:
+        _release_bind_lock(lock)
+
+
+_outbound_scope = contextvars.ContextVar("outbound_scope", default=None)
+
+
+def cmd_push_grant(task, owner=None):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", task):
+        return 2
+    lock = _acquire_bind_lock()
+    if lock is None:
+        return 4
+    try:
+        config = _load_owner_config()
+        grants = config.setdefault("push_grants", {})
+        if not isinstance(grants, dict):
+            return 1
+        if owner is None:
+            if grants.pop(task, None) is None:
+                return 1
+        else:
+            if task in grants or owner not in config["owner_ids"]:
+                return 1
+            grants[task] = {"owner": owner, "epoch": config["epochs"].get(owner, 0)}
+        _save_json_atomic(_owner_path(), config)
+    except (OSError, OwnerConfigError):
+        return 1
+    finally:
+        _release_bind_lock(lock)
+    print("PUSH_GRANT_REVOKED" if owner is None else "PUSH_GRANT_SAVED")
+    return 0
+
+
+def _push_granted(config, owner, task):
+    grants = config.get("push_grants")
+    return (isinstance(grants, dict) and owner in config["owner_ids"]
+            and grants.get(task) == {"owner": owner, "epoch": config["epochs"].get(owner, 0)})
+
+
+def _run_proactive(command, target, content, args):
+    key, rest, missing_key = _pop_key(args)
+    if missing_key or not key or len(rest) != 2 or rest[0] != "--task" or not rest[1]:
+        print("PUSH_GRANT_REQUIRED: use --task <id> --key <operation-id>")
+        return 2
+    task = rest[1]
+    try:
+        config = _load_owner_config()
+    except OwnerConfigError:
+        return 1
+    if not _push_granted(config, target, task):
+        print("PUSH_NOT_AUTHORIZED")
+        return 1
+    scope = _outbound_scope.set((target, config["epochs"].get(target, 0), None, task))
+    try:
+        bound_key = f"task:{task}:{key}"
+        if command == "proactive":
+            return cmd_proactive(target, content, key=bound_key)
+        return cmd_proactive_media(target, content,
+                                   {"proactive-image": 2, "proactive-file": 4,
+                                    "proactive-video": 5}[command], key=bound_key)
+    finally:
+        _outbound_scope.reset(scope)
 
 
 def headers(token=None):
@@ -3276,12 +3215,49 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _API_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
+MAX_API_BYTES = 8 * 1024 * 1024
+MAX_TEXT_BYTES = 64 * 1024
+MAX_QUEUE_CHARS = MAX_API_BYTES * 4
+
+
+def _require_current_owner(owner, token):
+    current = load_session().get("bot_token")
+    if not token or current != token or not _owner_allowed(owner):
+        raise PermissionError("OWNER_NOT_AUTHORIZED")
+    scope = _outbound_scope.get()
+    if scope is not None:
+        target, epoch, claim, task = scope
+        config = _load_owner_config()
+        if target != owner or config["epochs"].get(owner, 0) != epoch:
+            raise PermissionError("OWNER_NOT_AUTHORIZED")
+        if task and not _push_granted(config, owner, task):
+            raise PermissionError("PUSH_NOT_AUTHORIZED")
+        if claim and not _claim_entries(claim):
+            raise PermissionError("CLAIM_NOT_AUTHORIZED")
+
+
 def api(method, path, body=None, token=None, timeout=40):
+    if path == "ilink/bot/sendmessage":
+        _require_current_owner(body["msg"]["to_user_id"], token)
+    elif path == "ilink/bot/getuploadurl":
+        _require_current_owner(body["to_user_id"], token)
+    elif path in ("ilink/bot/getconfig", "ilink/bot/sendtyping"):
+        _require_current_owner(body["ilink_user_id"], token)
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with _API_OPENER.open(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    with _API_OPENER.open(req, timeout=timeout) as response:
+        return _read_json_response(response)
+
+
+def _read_json_response(response):
+    data = response.read(MAX_API_BYTES + 1)
+    if len(data) > MAX_API_BYTES:
+        raise ValueError("HTTP_RESPONSE_TOO_LARGE")
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise ValueError("HTTP_RESPONSE_NOT_OBJECT")
+    return result
 
 
 def load_session():
@@ -3333,7 +3309,7 @@ def _print_qrcode(data):
         # A QR code IS a login credential (scanning it logs in as the
         # bot): create it 0600 from the start, and tighten a
         # pre-existing file too.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         try:
             os.write(fd, base64.b64decode(b64))
         finally:
@@ -3370,11 +3346,28 @@ def cmd_qrcode():
 
 
 def _save_login_session(st):
-    s = load_session()
-    s["bot_token"] = st["bot_token"]
-    s["baseurl"] = st.get("baseurl", "")
-    s["login_at"] = int(time.time())
-    save_session(s)
+    session = load_session()
+    token = st.get("bot_token")
+    if not isinstance(token, str) or not token:
+        print("LOGIN_FAILED:no_token")
+        return False
+    if session.get("bot_token") != token:
+        state_dir = _hook_state_dir()
+        if (os.path.lexists(SESSION_FILE) or load_owner_ids() or load_bind_state()
+                or any(os.path.lexists(os.path.join(state_dir, name)) for name in (
+                    "ilink-pending.json", "ilink-processing.json", DAEMON_COMMIT_PENDING_NAME))
+                or any(os.path.lexists(file) for file in (
+                    CONTACTS_FILE, SEEN_FILE, SEND_LEDGER_FILE, QUOTE_CACHE_FILE))):
+            print("LOGIN_FAILED:use_fresh_profile_for_changed_session")
+            return False
+    session.update(bot_token=token, baseurl=st.get("baseurl", ""),
+                   login_at=int(time.time()))
+    save_session(session)
+    for name in os.listdir(BRIDGE):
+        if re.fullmatch(r"qrcode\.[A-Za-z0-9_]{1,16}", name):
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(BRIDGE, name))
+    return True
 
 
 def _redact_login_redirect(redirect):
@@ -3389,7 +3382,7 @@ def _redact_login_redirect(redirect):
         parsed = urlparse(redirect)
         if parsed.scheme:
             return f"{parsed.hostname or ''}{parsed.path or '/'}"
-        return f"ilinkai.weixin.qq.com/{redirect.lstrip('/')}"
+        return f"ilinkai.weixin.qq.com/{parsed.path.lstrip('/')}"
     except Exception:
         return "ilinkai.weixin.qq.com/<redacted>"
 
@@ -3414,8 +3407,8 @@ def _follow_login_redirect(redirect):
                     redirect, allowed_hosts=("ilinkai.weixin.qq.com",)):
                 return {}
             req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                return json.loads(resp.read().decode())
+            with _open_without_redirect(req, timeout=35) as resp:
+                return _read_json_response(resp)
         return api("GET", redirect, timeout=35)
     except Exception:
         return {}
@@ -3459,12 +3452,14 @@ def cmd_login(qrcode, wait_secs=300):
         status = st.get("status")
         print(f"SCAN_STATUS:{status}", flush=True)
         if status == "confirmed":
-            _save_login_session(st)
+            if not _save_login_session(st):
+                return 1
             print("LOGIN_OK")
             return 0
         if status == "binded" or st.get("binded_redirect"):
             if st.get("bot_token"):
-                _save_login_session(st)
+                if not _save_login_session(st):
+                    return 1
                 print("LOGIN_OK")
                 return 0
             print("LOGIN_FAILED:binded_no_token")
@@ -3477,7 +3472,8 @@ def cmd_login(qrcode, wait_secs=300):
             if (isinstance(followed, dict)
                     and followed.get("status") == "confirmed"
                     and followed.get("bot_token")):
-                _save_login_session(followed)
+                if not _save_login_session(followed):
+                    return 1
                 print("LOGIN_OK")
                 return 0
             time.sleep(2)
@@ -3657,9 +3653,15 @@ def _poll_round():
         print(f"CURSOR_RESET_WARNING: session cursor empty with "
               f"{len(load_seen())} seen ids; old messages may reappear",
               file=sys.stderr)
-    fresh, new_ids = filter_seen(data.get("msgs") or [])
+    incoming = data.get("msgs", [])
+    if incoming is None:
+        incoming = []
+    if not isinstance(incoming, list) or not isinstance(new_buf, str):
+        return "poll_error", {"error": "invalid response batch"}
+    fresh, new_ids = filter_seen(incoming)
     try:
-        owners = load_owner_ids()
+        owner_config = _load_owner_config()
+        owners = owner_config["owner_ids"]
     except OwnerConfigError as e:
         # A damaged allowlist is not "nobody bound": treating it as an
         # empty set would turn the owner into a stranger and advance
@@ -3677,6 +3679,9 @@ def _poll_round():
     pending_svr = {}
     echo_ids = set()  # bot message_ids echoed back this round (delivery confirmations)
     for m in fresh:
+        items = m.get("item_list")
+        if not isinstance(items, list):
+            items = []
         if m.get("message_type") == 2:
             # The bot's own words echoed back: cache only, never queue.
             # No media download here: a descriptor is enough for a
@@ -3684,11 +3689,14 @@ def _poll_round():
             # the full text of bot messages it sent.
             parts = []
             kinds = []
-            for item in m.get("item_list") or []:
-                t = item.get("type") or 0
+            for item in items:
+                if not isinstance(item, dict) or type(item.get("type")) is not int:
+                    continue
+                t = item["type"]
                 if t == 1:
-                    tx = (item.get("text_item") or {}).get("text", "")
-                    if tx:
+                    content = item.get("text_item")
+                    tx = content.get("text") if isinstance(content, dict) else None
+                    if isinstance(tx, str) and tx:
                         parts.append(tx)
                         kinds.append("text")
                 elif t in (2, 4, 5):
@@ -3734,19 +3742,32 @@ def _poll_round():
         cache_parts = []
         cache_kinds = []
         media_pending = False  # this message carries media awaiting fetch
-        for item in m.get("item_list") or []:
-            t = item.get("type") or 0
+        for item_index, item in enumerate(items):
+            if not isinstance(item, dict) or type(item.get("type")) is not int:
+                print("POLL_ITEM_INVALID: expected typed item", file=sys.stderr)
+                continue
+            t = item["type"]
+            subitem_name = {1: "text_item", **ITEM_KEY}.get(t)
+            subitem = item.get(subitem_name)
+            if subitem_name and subitem is not None and not isinstance(subitem, dict):
+                print("POLL_ITEM_INVALID: invalid item body", file=sys.stderr)
+                continue
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
             entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
-                     "message_id": m.get("message_id")}
+                     "message_id": m.get("message_id"), "item_index": item_index,
+                     "owner_epoch": owner_config["epochs"].get(from_id, 0)}
             if t == 1:  # TEXT
                 entry["text"] = (item.get("text_item") or {}).get("text", "")
+                if not isinstance(entry["text"], str) or entry["text"].startswith("PAIR "):
+                    continue
                 if entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("text")
             elif t == 3:  # VOICE: 可能带语音转写文本
                 entry["text"] = (item.get("voice_item") or {}).get("text", "")
                 entry["voice_duration_ms"] = (item.get("voice_item") or {}).get("playtime", 0)
+                if not isinstance(entry["text"], str):
+                    entry["text"] = ""
                 if entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("voice")
@@ -3776,7 +3797,9 @@ def _poll_round():
                 entry["text"] = f"[未知消息类型 {t}]"
             ref_msg = item.get("ref_msg")
             if isinstance(ref_msg, dict) and ref_msg:
-                ref_item = ref_msg.get("message_item") or {}
+                ref_item = ref_msg.get("message_item")
+                if not isinstance(ref_item, dict):
+                    ref_item = {}
                 if ref_item.get("msg_id"):
                     entry["ref_msg_id"] = str(ref_item["msg_id"])
                 if ref_msg.get("svr_id"):
@@ -3818,7 +3841,12 @@ def _poll_round():
         # the daemon — contacts are best-effort (like the quote
         # cache) and refresh on the next inbound message.
         try:
-            _contacts_merge(contacts_updates)
+            approved = _load_owner_config()
+            retained = {owner: info for owner, info in contacts_updates.items()
+                        if owner in approved["owner_ids"]
+                        and approved["epochs"].get(owner, 0) == owner_config["epochs"].get(owner, 0)}
+            if retained:
+                _contacts_merge(retained)
         except Exception as e:
             print(f"CONTACTS_MERGE_FAILED:{type(e).__name__}: {e}",
                   file=sys.stderr)
@@ -4738,20 +4766,20 @@ def _validate_send_text(text):
 @_keyed_send_locked
 def cmd_proactive(to_user_id, text, key=None):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。
-    Trust boundary (review 2026-12-15, round 4, L-02): this command
-    does NOT check whether to_user_id is an owner. No recipient
-    authorization exists here by design — the local CLI caller IS
-    the trusted party (whoever can run this already holds the shell
-    and session.json). Do not expose these send commands to a
-    non-local caller and then assume an owner check protects them;
-    if that ever changes, add the check here first."""
+    """
+    if not _owner_allowed(to_user_id):
+        print("OWNER_NOT_AUTHORIZED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
         print("NO_TOKEN")
         return 1
     if text == "-":
-        text = sys.stdin.read()
+        text = sys.stdin.read(MAX_TEXT_BYTES + 1)
+    if len(text.encode()) > MAX_TEXT_BYTES:
+        print("SEND_TEXT_TOO_LARGE")
+        return 1
     _text_err = _validate_send_text(text)
     if _text_err:
         # 拒绝在任何 API 调用之前：不落账本意图、不发消息，只记审计。
@@ -4875,18 +4903,20 @@ def cmd_send(to_user_id, context_token, text, key=None):
     key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
     否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
     同一 client_id，服务端去重兜底，崩溃窗口也不重复投递。
-    Trust boundary (review 2026-12-15, round 4, L-02): like
-    cmd_proactive, this command does NOT check whether to_user_id is
-    an owner. The local CLI caller IS the trusted party (shell +
-    session.json); there is no recipient authorization here. Do not
-    expose this to a non-local caller and assume otherwise."""
+    """
+    if not _owner_allowed(to_user_id):
+        print("OWNER_NOT_AUTHORIZED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
         print("NO_TOKEN")
         return 1
     if text == "-":
-        text = sys.stdin.read()
+        text = sys.stdin.read(MAX_TEXT_BYTES + 1)
+    if len(text.encode()) > MAX_TEXT_BYTES:
+        print("SEND_TEXT_TOO_LARGE")
+        return 1
     _text_err = _validate_send_text(text)
     if _text_err:
         # 拒绝在任何 API 调用之前：不落账本意图、不发消息，只记审计。
@@ -5009,7 +5039,7 @@ def _typing_ticket(to_user_id, token, force=False):
                 "base_info": {"channel_version": CHANNEL_VERSION}},
                token=token, timeout=20)
     ticket = data.get("typing_ticket")
-    if ticket:
+    if ticket and _owner_allowed(to_user_id):
         _contacts_merge({to_user_id: {"typing_ticket": ticket,
                                       "typing_ticket_at": now}})
     return ticket
@@ -5021,6 +5051,8 @@ def _do_typing(to_user_id, status_word):
     cmd_typing is the CLI wrapper (prints the message). Decorative by
     design — a failure must never affect the reply flow (callers
     ignore the result)."""
+    if not _owner_allowed(to_user_id):
+        return False, "OWNER_NOT_AUTHORIZED"
     status = {"start": 1, "stop": 2}.get(status_word)
     if status is None:
         return False, "TYPING_BAD_STATUS"
@@ -5358,71 +5390,164 @@ def _daemon_queue_count(state_dir):
         return 0
 
 
-def _daemon_recycle_stale_processing(state_dir, now=None):
-    """Hybrid-mode crash recovery for ilink-processing.json.
+def _read_queue(path):
+    try:
+        with open(path) as stream:
+            contents = stream.read(MAX_QUEUE_CHARS + 1)
+    except FileNotFoundError:
+        return {"msgs": []}
+    if len(contents) > MAX_QUEUE_CHARS:
+        raise ValueError("queue too large")
+    batch = json.loads(contents)
+    if not isinstance(batch, dict) or not isinstance(batch.get("msgs"), list):
+        raise ValueError("invalid queue")
+    return batch
 
-    While the daemon holds the driver lock, ilink-watch.sh refuses to
-    recycle a stale processing file (fix4 H-08) so it cannot race
-    daemon batch landing. The daemon owns the lock, so it performs the
-    same recycle check here: require ctime > STALE_PROCESSING_SECS (10m)
-    and mtime >= STALE_PROCESSING_TOUCH_GRACE_SECS (60s, live worker
-    touch guard), and never overwrite a non-empty pending queue. Writes
-    DAEMON_STUCK_RECYCLED_NAME so the hook (sole writer of
-    alert-state.json) can record stuck_since and emit stuck_alert."""
+
+def _merge_queue_entries(first, second):
+    """Use item identities for new batches and preserve legacy multipart entries."""
+    seen = set()
+    merged = []
+    for entries in (first, second):
+        occurrences = Counter()
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("message_id") is not None:
+                base = (entry.get("from_user_id"), str(entry["message_id"]),
+                        entry.get("owner_epoch", 0))
+                index = entry.get("item_index", occurrences[base])
+                occurrences[base] += 1
+                key = (*base, index)
+                if key in seen:
+                    continue
+                seen.add(key)
+            merged.append(entry)
+    return merged
+
+
+def _daemon_recycle_stale_processing(state_dir, now=None, min_age=STALE_PROCESSING_SECS):
     proc = os.path.join(state_dir, "ilink-processing.json")
     pending = os.path.join(state_dir, "ilink-pending.json")
-    if not os.path.exists(proc):
-        return False
-    if _daemon_queue_count(state_dir) > 0:
+    if not os.path.lexists(proc):
         return False
     try:
-        st = os.stat(proc)
-    except OSError:
-        return False
-    now_s = time.time() if now is None else float(now)
-    if (now_s - st.st_ctime) <= STALE_PROCESSING_SECS:
-        return False
-    if (now_s - st.st_mtime) < STALE_PROCESSING_TOUCH_GRACE_SECS:
-        return False
-    if not os.path.exists(pending):
-        try:
-            os.link(proc, pending)
-        except (FileExistsError, FileNotFoundError):
-            return False
-        except OSError:
-            if os.path.exists(pending):
-                return False
+        with _fetch_media_lock(proc):
             try:
-                os.replace(proc, pending)
-            except OSError:
-                return False
-        else:
-            try:
-                os.unlink(proc)
+                info = os.stat(proc, follow_symlinks=False)
             except FileNotFoundError:
-                pass
-            except OSError:
-                try:
-                    os.unlink(pending)
-                except OSError:
-                    pass
                 return False
-    else:
-        if _daemon_queue_count(state_dir) > 0:
-            return False
-        try:
-            os.replace(proc, pending)
-        except OSError:
-            return False
-    _daemon_log(state_dir, "recovered stale processing file to pending")
+            now = time.time() if now is None else now
+            if (now - info.st_ctime <= min_age
+                    or now - info.st_mtime < STALE_PROCESSING_TOUCH_GRACE_SECS):
+                return False
+            try:
+                old = _read_queue(proc)
+            except ValueError:
+                quarantine = f"{proc}.corrupt-{time.time_ns()}"
+                os.replace(proc, quarantine)
+                _daemon_log(state_dir, f"PROCESSING_CORRUPT: quarantined as {quarantine}")
+                return False
+            current = _read_queue(pending)
+            merged = _merge_queue_entries(old["msgs"], current["msgs"])
+            _atomic_write(pending, lambda f: json.dump({"msgs": merged}, f, ensure_ascii=False),
+                          durable=True)
+            os.unlink(proc)
+            _fsync_dir(state_dir)
+            _daemon_log(state_dir, "recovered stale processing file to pending")
+            _atomic_write(os.path.join(state_dir, DAEMON_STUCK_RECYCLED_NAME),
+                          lambda f: f.write(str(max(1, int(now) - min_age))))
+            return True
+    except (OSError, ValueError, TypeError) as error:
+        _daemon_log(state_dir, f"QUEUE_RECOVERY_FAILED:{type(error).__name__}")
+        return False
+
+
+def cmd_queue_land():
+    """Durably publish the Hook batch before shell submits its cursor."""
+    state = _hook_state_dir()
+    pending = os.path.join(state, "ilink-pending.json")
     try:
-        _atomic_write(
-            os.path.join(state_dir, DAEMON_STUCK_RECYCLED_NAME),
-            lambda f: f.write(str(max(1, int(now_s) - STALE_PROCESSING_SECS))),
-        )
-    except OSError:
-        pass
-    return True
+        contents = sys.stdin.read(MAX_QUEUE_CHARS + 1)
+        if len(contents) > MAX_QUEUE_CHARS:
+            raise ValueError("queue too large")
+        batch = json.loads(contents)
+        if not isinstance(batch, dict) or not isinstance(batch.get("msgs"), list):
+            raise ValueError("invalid queue")
+        with _fetch_media_lock(pending):
+            if _read_queue(pending)["msgs"]:
+                return 1
+            _atomic_write(pending, lambda f: json.dump(batch, f, ensure_ascii=False), durable=True)
+        return 0
+    except (OSError, ValueError):
+        print("QUEUE_LAND_FAILED")
+        return 1
+
+
+def cmd_claim():
+    state = _hook_state_dir()
+    pending = os.path.join(state, "ilink-pending.json")
+    processing = os.path.join(state, "ilink-processing.json")
+    try:
+        with _fetch_media_lock(pending):
+            if os.path.lexists(processing):
+                print("QUEUE_BUSY")
+                return 1
+            entries = _authorized_entries(_read_queue(pending)["msgs"])
+            if not entries:
+                if os.path.isfile(pending):
+                    os.unlink(pending)
+                    _fsync_dir(state)
+                print("QUEUE_EMPTY")
+                return 0
+            claim = secrets.token_hex(16)
+            _save_json_atomic(pending, {"claim": claim, "msgs": entries})
+            os.replace(pending, processing)
+            _fsync_dir(state)
+        print(f"QUEUE_CLAIMED:{claim}")
+        return 0
+    except (OSError, ValueError, OwnerConfigError):
+        print("QUEUE_CLAIM_FAILED")
+        return 1
+
+
+def _claim_entries(claim, refresh=False, finish=False):
+    path = os.path.join(_hook_state_dir(), "ilink-processing.json")
+    with _fetch_media_lock(path):
+        batch = _read_queue(path)
+        if batch.get("claim") != claim:
+            raise PermissionError("claim is no longer current")
+        entries = _authorized_entries(batch["msgs"])
+        if finish:
+            os.unlink(path)
+            _fsync_dir(os.path.dirname(path))
+        elif refresh and entries and len(entries) == len(batch["msgs"]):
+            os.utime(path, None)
+        return entries if len(entries) == len(batch["msgs"]) else []
+
+
+def _reply_to_claim(claim, kind, content, key):
+    try:
+        entries = _claim_entries(claim)
+    except (OSError, ValueError, OwnerConfigError):
+        print("CLAIM_NOT_AUTHORIZED")
+        return 1
+    owners = {entry["from_user_id"] for entry in entries}
+    if len(owners) != 1:
+        print("CLAIM_RECIPIENT_AMBIGUOUS")
+        return 1
+    recipient = next(iter(owners))
+    token = next((entry["context_token"] for entry in reversed(entries)
+                  if entry.get("context_token")), None)
+    if not token:
+        print("NO_CONTEXT_TOKEN")
+        return 1
+    scope = _outbound_scope.set((recipient, entries[0].get("owner_epoch", 0), claim, None))
+    try:
+        if kind == "reply":
+            return cmd_send(recipient, token, content, key=key)
+        return cmd_send_media(recipient, token, content,
+                              {"reply-image": 2, "reply-file": 4, "reply-video": 5}[kind], key=key)
+    finally:
+        _outbound_scope.reset(scope)
 
 
 def _daemon_commit_pending_age(state_dir):
@@ -5514,7 +5639,8 @@ def _daemon_flush_commit_pending(state_dir):
         try:
             os.remove(staging)
         except OSError:
-            pass
+            _daemon_log(state_dir, "COMMIT_RETRY_FAILED: cannot clear staging")
+            return False
         _daemon_log(state_dir, "retried pending commit OK")
         return True
     _daemon_log(state_dir,
@@ -5556,7 +5682,7 @@ def _daemon_land_batch(state_dir, payload):
     # typing round trip below (getconfig + sendtyping can take 60s+),
     # so a slow typing cannot push the heartbeat past the hook's
     # 60s stale threshold and trip a spurious daemon_stale alert.
-    _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False))
+    _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False), durable=True)
     _daemon_log(state_dir, f"received {len(msgs)} message(s)")
     owner = _daemon_load_owner_id()
     sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
@@ -5700,7 +5826,7 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                 break
             _daemon_touch_heartbeat(state_dir)
             pending_n = _daemon_queue_count(state_dir)
-            if pending_n == 0 and _daemon_recycle_stale_processing(state_dir):
+            if _daemon_recycle_stale_processing(state_dir):
                 pending_n = _daemon_queue_count(state_dir)
             if pending_n > 0:
                 # A failed commit from the previous round leaves its
@@ -5943,18 +6069,9 @@ def _upload_media(to_user_id, data, media_type, token):
             upload_param = r.get("upload_param")
             full_url = r.get("upload_full_url")
             if not upload_param and not full_url:
-                raise RuntimeError(f"getuploadurl no upload_param: {str(r)[:200]}")
+                raise RuntimeError("getuploadurl returned no upload destination")
             if full_url and not _validate_upload_url(full_url):
-                # Issue #19: structural validation only (see
-                # _validate_upload_url) — the host allowlist used to
-                # live here and broke uploads on deployments whose
-                # server returns a different CDN host. The rejection
-                # records only the host, never the query: the URL
-                # carries a signed query string.
-                from urllib.parse import urlparse as _urlparse
-                _host = (_urlparse(full_url).hostname or "?")
-                raise RuntimeError(
-                    f"upload_full_url rejected: {_host}")
+                raise RuntimeError("upload_full_url rejected by destination policy")
             # Prefer a server-provided full upload URL when present; fall back
             # to the constructed CDN URL otherwise.
             url = full_url or (
@@ -5962,7 +6079,8 @@ def _upload_media(to_user_id, data, media_type, token):
                 f"{quote(upload_param, safe='')}&filekey={filekey}")
             req = urllib.request.Request(url, data=ciphertext, method="POST",
                                          headers={"Content-Type": "application/octet-stream"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            _require_current_owner(to_user_id, token)
+            with _open_without_redirect(req, timeout=120) as resp:
                 download_param = resp.headers.get("x-encrypted-param")
             if not download_param:
                 raise RuntimeError("CDN upload: no x-encrypted-param header")
@@ -6008,9 +6126,43 @@ def _media_item(path, up, media_type, playtime_ms=0):
                                      "len": str(up["rawsize"])}}
 
 
+def _outbox_dir(create=False):
+    directory = os.path.abspath(os.path.join(BRIDGE, "outbox"))
+    if create:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
+
+
+def _read_staged_media(path):
+    """Only immediate outbox entries, opened once with a bounded regular-file read."""
+    directory = _outbox_dir()
+    target = os.path.abspath(path)
+    if os.path.dirname(target) != directory:
+        raise PermissionError("media must be staged in the bridge outbox")
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(os.path.basename(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=root)
+        with os.fdopen(fd, "rb") as media:
+            info = os.fstat(media.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PermissionError("media must be a regular staged file")
+            if info.st_size > MEDIA_MAX_BYTES:
+                raise _MediaTooLarge("staged file exceeds limit")
+            data = media.read(MEDIA_MAX_BYTES + 1)
+            if len(data) > MEDIA_MAX_BYTES:
+                raise _MediaTooLarge("staged file exceeds limit")
+            return data
+    finally:
+        os.close(root)
+
+
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
+    if not _owner_allowed(to_user_id):
+        print("OWNER_NOT_AUTHORIZED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -6045,29 +6197,12 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
             print("SEND_ALREADY_SENT")
             return 0
     try:
-        size_before = os.path.getsize(path)
-        if size_before > MEDIA_MAX_BYTES:
-            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
-                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
-                  f"into memory")
-            return 1
+        data = _read_staged_media(path)
+    except _MediaTooLarge:
+        print("MEDIA_TOO_LARGE")
+        return 1
     except OSError as e:
-        print(f"MEDIA_READ_ERROR:{e}")
-        return 1
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except Exception as e:
-        print(f"MEDIA_READ_ERROR:{e}")
-        return 1
-    # M-35: the size check above and this read are not atomic — a
-    # file that grows mid-read used to slip past the cap. Re-check
-    # the bytes actually read (not just the pre-read size) before
-    # encrypting/uploading. A shrink mid-read is harmless: the
-    # upload body is built from len(data), so it stays consistent.
-    if len(data) > MEDIA_MAX_BYTES:
-        print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} grew past "
-              f"{MEDIA_MAX_BYTES} bytes during read, refusing")
+        print(f"MEDIA_READ_ERROR:{type(e).__name__}")
         return 1
     if media_type == 2 and not _looks_like_image(data):
         # M-35: send-image with non-image bytes — refuse locally
@@ -6141,6 +6276,9 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
+    if not _owner_allowed(to_user_id):
+        print("OWNER_NOT_AUTHORIZED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -6182,26 +6320,12 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     if not key:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
     try:
-        size_before = os.path.getsize(path)
-        if size_before > MEDIA_MAX_BYTES:
-            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
-                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
-                  f"into memory")
-            return 1
+        data = _read_staged_media(path)
+    except _MediaTooLarge:
+        print("MEDIA_TOO_LARGE")
+        return 1
     except OSError as e:
-        print(f"MEDIA_READ_ERROR:{e}")
-        return 1
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except Exception as e:
-        print(f"MEDIA_READ_ERROR:{e}")
-        return 1
-    # M-35: same post-read cap re-check and send-image magic check
-    # as cmd_send_media (see there for the rationale).
-    if len(data) > MEDIA_MAX_BYTES:
-        print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} grew past "
-              f"{MEDIA_MAX_BYTES} bytes during read, refusing")
+        print(f"MEDIA_READ_ERROR:{type(e).__name__}")
         return 1
     if media_type == 2 and not _looks_like_image(data):
         print(f"MEDIA_NOT_IMAGE:{os.path.basename(path)} is not a "
@@ -6640,7 +6764,7 @@ _SMOKE_TEXT = ("🔥 冒烟测试：这条是 ilink.py smoke-test 发出的测�
                "下一条是测试图片，收到请忽略。")
 
 
-def cmd_smoke_test(no_send=False, to_user_id=None):
+def cmd_smoke_test(no_send=True, to_user_id=None):
     """End-to-end chain check, beyond health's local-state snapshot:
     login probe, local receive readiness, a real proactive text +
     image to the owner (unless --no-send), and send-ledger
@@ -6679,6 +6803,10 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
                 print(f"PROACTIVE_FAILED:owner config unreadable: {e}")
                 return 1
             target = sorted(owners)[0] if owners else None
+
+    if target and not _owner_allowed(target):
+        print("OWNER_NOT_AUTHORIZED")
+        return 1
 
     # -- login: session token + the same live getconfig probe health
     # uses (no side effects, does not touch the message cursor).
@@ -6771,7 +6899,8 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
             _check("send", "FAIL", detail)
         tmp_path = None
         try:
-            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="ilink-smoke-")
+            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="ilink-smoke-",
+                                           dir=_outbox_dir(create=True))
             with os.fdopen(fd, "wb") as f:
                 f.write(base64.b64decode(_SMOKE_PNG_B64))
             code, detail = _run_leg(cmd_proactive_media, target, tmp_path, 2)
@@ -6956,7 +7085,10 @@ def cmd_append_chatlog(text=None):
     CHATLOG_MAX_LINES, so a missed monthly rotate cannot grow the
     file without bound (L-22)."""
     if text is None:
-        text = sys.stdin.read()
+        text = sys.stdin.read(MAX_TEXT_BYTES + 1)
+    if len(text.encode()) > MAX_TEXT_BYTES:
+        print("APPEND_FAILED:too_large")
+        return 1
     lines = [ln if ln.endswith("\n") else ln + "\n"
              for ln in text.splitlines()]
     if not lines:
@@ -6966,12 +7098,12 @@ def cmd_append_chatlog(text=None):
     try:
         os.makedirs(BRIDGE, exist_ok=True)
         with _chatlog_lock():
-            if not os.path.exists(path):
-                # Created 0600 from the first byte (L-03): a plain
-                # open(path, "a") would create it 0644.
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
-                os.close(fd)
-            with open(path, "a") as f:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600)
+            with os.fdopen(fd, "a") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise OSError("chatlog must be a regular file")
+                os.fchmod(f.fileno(), 0o600)
                 f.writelines(lines)
             _trim_chatlog(path)
     except OSError as e:
@@ -7518,17 +7650,66 @@ def main(argv):
                 return 2
         else:
             wait = 300
-        return cmd_login(argv[2], wait)
+        login_lock = _acquire_bind_lock()
+        if login_lock is None:
+            return 4
+        driver_lock = None
+        try:
+            driver_lock = _acquire_bind_driver_lock(_hook_state_dir())
+            if driver_lock is None:
+                print("LOGIN_DRIVER_RUNNING")
+                return 5
+            return cmd_login(argv[2], wait)
+        except (OSError, OwnerConfigError):
+            print("LOGIN_STATE_ERROR")
+            return 1
+        finally:
+            if driver_lock is not None:
+                driver_lock.close()
+            _release_bind_lock(login_lock)
+    if cmd == "grant-push":
+        return cmd_push_grant(argv[3], owner=argv[2]) if len(argv) == 4 else 2
+    if cmd == "revoke-push":
+        return cmd_push_grant(argv[2]) if len(argv) == 3 else 2
     if cmd == "bind":
-        args = [a for a in argv[2:] if a != "--force"]
-        if args:
-            secs = _int_arg(args[0], "ilink.py bind [seconds] [--force]",
-                            min_value=0)
+        if len(argv) > 3:
+            return 2
+        secs = BIND_DEFAULT_SECONDS
+        if len(argv) == 3:
+            secs = _int_arg(argv[2], "ilink.py bind [seconds]", min_value=0)
             if secs is None:
                 return 2
-        else:
-            secs = BIND_DEFAULT_SECONDS
-        return cmd_bind(secs, force="--force" in argv[2:])
+        return cmd_bind(secs)
+    if cmd in ("bind-confirm", "revoke-owner"):
+        if len(argv) != 3 or not argv[2]:
+            return 2
+        return cmd_confirm_bind(argv[2]) if cmd == "bind-confirm" else cmd_revoke_owner(argv[2])
+    if cmd == "queue-land":
+        return cmd_queue_land()
+    if cmd == "queue-recover":
+        seconds = _int_arg(argv[2], "queue-recover <min_age_seconds>", min_value=0) if len(argv) == 3 else None
+        if seconds is None:
+            return 2
+        return 0 if _daemon_recycle_stale_processing(_hook_state_dir(), min_age=seconds) else 1
+    if cmd == "claim":
+        return cmd_claim() if len(argv) == 2 else 2
+    if cmd in ("claim-refresh", "claim-check", "claim-read", "claim-finish"):
+        if len(argv) != 3 or not argv[2]:
+            return 2
+        try:
+            entries = _claim_entries(argv[2], refresh=cmd == "claim-refresh", finish=cmd == "claim-finish")
+        except (OSError, ValueError, OwnerConfigError):
+            return 1
+        if entries and cmd == "claim-read":
+            private_fields = {"context_token", "media_item"}
+            messages = [{field: value for field, value in entry.items() if field not in private_fields}
+                        for entry in entries]
+            print(json.dumps({"msgs": messages}, ensure_ascii=False))
+        return 0 if entries or cmd == "claim-finish" else 1
+    if cmd in ("reply", "reply-image", "reply-file", "reply-video"):
+        if len(argv) != 6 or argv[4] != "--key" or not argv[5]:
+            return 2
+        return _reply_to_claim(argv[2], cmd, argv[3], argv[5])
     if cmd == "poll":
         return cmd_poll()
     if cmd == "commit":
@@ -7538,13 +7719,13 @@ def main(argv):
     if cmd == "health":
         return cmd_health(offline="--offline" in argv)
     if cmd == "smoke-test":
-        no_send = "--no-send" in argv
-        to = None
-        args = [a for a in argv[2:] if a != "--no-send"]
-        for i, a in enumerate(args):
-            if a == "--to" and i + 1 < len(args):
-                to = args[i + 1]
-        return cmd_smoke_test(no_send=no_send, to_user_id=to)
+        args = argv[2:]
+        if not args or args == ["--no-send"]:
+            return cmd_smoke_test(no_send=True)
+        if len(args) == 3 and args[:2] == ["--send", "--to"] and args[2]:
+            return cmd_smoke_test(no_send=False, to_user_id=args[2])
+        print("usage: smoke-test [--no-send | --send --to <owner>]")
+        return 2
     if cmd == "watchdog":
         age = WATCHDOG_MAX_AGE_MINS
         args = argv[2:]
@@ -7599,6 +7780,11 @@ def main(argv):
                   "[--max-total-mb N] (N must be >= 0)", file=sys.stderr)
             return 2
         return cmd_prune_media(age, total_mb * 1024 * 1024, dry_run)
+    if (cmd in ("update-to", "rollback", "subscribe", "unsubscribe", "update-offer-check")
+            or cmd == "version-check" and "--notify" in argv):
+        if os.environ.get("ILINK_ENABLE_LEGACY_UPDATE") != "1":
+            print("LEGACY_UPDATE_DISABLED")
+            return 1
     if cmd == "version-check":
         return cmd_version_check(notify="--notify" in argv)
     if cmd == "update-offer-check":
@@ -7631,14 +7817,9 @@ def main(argv):
             return 2
         return cmd_send(argv[2], argv[3], argv[4], key=key)
     if cmd == "proactive":
-        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>]"):
+        if not _need(argv, 4, "ilink.py proactive <owner> <text> --task <id> --key <id>"):
             return 2
-        key, _, missing_key = _pop_key(argv[4:])
-        if missing_key:
-            print("usage: ilink.py proactive <to> <text> [--key <id>] "
-                  "(--key needs a value)", file=sys.stderr)
-            return 2
-        return cmd_proactive(argv[2], argv[3], key=key)
+        return _run_proactive(cmd, argv[2], argv[3], argv[4:])
     if cmd == "typing":
         if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
             return 2
@@ -7691,16 +7872,7 @@ def main(argv):
         print("VOICE_UNSUPPORTED: outbound voice is silently dropped by the channel; send audio as FILE (wav) via send-file")
         return 1
     if cmd in ("proactive-image", "proactive-file", "proactive-video"):
-        if not _need(argv, 4, f"ilink.py {cmd} <to> <path> [--key <id>]"):
-            return 2
-        key, _, missing_key = _pop_key(argv[4:])
-        if missing_key:
-            print(f"usage: ilink.py {cmd} <to> <path> [--key <id>] "
-                  "(--key needs a value)", file=sys.stderr)
-            return 2
-        return cmd_proactive_media(argv[2], argv[3],
-                                   {"proactive-image": 2, "proactive-file": 4,
-                                    "proactive-video": 5}[cmd], key=key)
+        return _run_proactive(cmd, argv[2], argv[3], argv[4:]) if len(argv) >= 4 else 2
     if cmd == "proactive-voice":
         if not _need(argv, 4, "ilink.py proactive-voice <to> <path> [playtime_ms] [--key <id>]"):
             return 2

@@ -32,12 +32,14 @@ set -euo pipefail
 # message text + context_token, commit staging) must land 0600 like
 # the daemon's _atomic_write files, not 0644 under a default umask.
 umask 077
+if [ "${HATCH_HOOK_DRY_RUN:-0}" = 1 ]; then
+  printf '%s\n' "dry-run: no runtime, network or queue changes"
+  exit 0
+fi
+unset ILINK_MEDIA_URL_ALLOW_LOOPBACK ILINK_ENABLE_LEGACY_UPDATE
 # L-05: the hook runtime is sourced code — refuse to run when its
 # location is unset (set -u would otherwise abort with a cryptic
-# error) or unreadable. Ownership/world-writability is checked too,
-# but only warns: in some deployments the runtime is owned by
-# another trusted user, and refusing there would break a working
-# bridge — the unset/unreadable cases are the hard failures.
+# error), unreadable, symlinked, or writable by other users.
 if [ -z "${HATCH_HOOK_RUNTIME:-}" ]; then
   echo "ilink-watch: HATCH_HOOK_RUNTIME is not set; refusing to run without the hook runtime" >&2
   exit 1
@@ -48,23 +50,20 @@ if [ ! -r "$HATCH_HOOK_RUNTIME" ]; then
 fi
 _runtime_owner=$(stat -c %U "$HATCH_HOOK_RUNTIME" 2>/dev/null || echo "")
 _runtime_mode=$(stat -c %a "$HATCH_HOOK_RUNTIME" 2>/dev/null || echo "")
-if [ -n "$_runtime_owner" ] && [ "$_runtime_owner" != "$(id -un 2>/dev/null || echo "")" ] && [ "$_runtime_owner" != "root" ]; then
-  echo "ilink-watch: WARNING: HATCH_HOOK_RUNTIME is owned by $_runtime_owner, not the current user or root" >&2
-fi
-# Group/world-writable (write bits outside the owner digit): anyone
-# who can write the runtime can inject code into this script.
-if [ -n "$_runtime_mode" ] && [ $((8#$_runtime_mode & 8#022)) -ne 0 ]; then
-  echo "ilink-watch: WARNING: HATCH_HOOK_RUNTIME is group/world-writable (mode $_runtime_mode)" >&2
+if [ -L "$HATCH_HOOK_RUNTIME" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ] \
+   || [ -z "$_runtime_owner" ] || [ -z "$_runtime_mode" ] \
+   || { [ "$_runtime_owner" != "$(id -un)" ] && [ "$_runtime_owner" != "root" ]; } \
+   || [ $((8#$_runtime_mode & 8#022)) -ne 0 ]; then
+  echo "ilink-watch: hook runtime file is not trusted" >&2
+  exit 1
 fi
 source "$HATCH_HOOK_RUNTIME"
 
 # Paths are parameterized for this public example. In production these point
 # at the bridge's data dir and the hook state dir.
 BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
-# Canonical name/default match `ilink.py health` (ILINK_HOOK_STATE_DIR,
-# ~/hooks/state) — the two MUST agree or health inspects an empty dir.
-# ILINK_HOOK_STATE is the legacy name, still honored as an alias.
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
+export ILINK_DATA_DIR="$BRIDGE" ILINK_HOOK_STATE_DIR="$STATE_DIR"
 mkdir -p "$STATE_DIR"
 # NOW 必须在驱动锁检查之前赋值：hybrid 分支用它算 daemon 心跳年龄。
 NOW=$(date +%s)
@@ -502,129 +501,16 @@ aset() {
   mv "$tmp" "$ALERT" 2>/dev/null || true
 }
 
-# 更新提醒：每小时最多跑一次 version-check --notify（后台跑，不阻塞
-# 消息处理；未订阅时它只打印 NO_SUBSCRIBERS，不发任何消息）
-vc_last=$(astate vc_last)
-case "$vc_last" in ''|*[!0-9]*) vc_last=0 ;; esac
-if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
-  aset vc_last "$NOW"
-  if [ "$DRY" != "1" ]; then
-    (python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" version-check --notify >/dev/null 2>&1 &) || true
-  else
-    silent "dry-run: would run version-check --notify"
-  fi
-fi
-
-# 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
-# 注意：必须用 -cmin（inode 变更时间）而非 -mmin（内容修改时间）：
-# worker 用 mv 认领队列时 mtime 保留为消息落盘时间，若消息在 pending 里
-# 积压超过 10 分钟，认领瞬间就会被误判过期、打回 pending 形成乒乓循环。
-# mv 会刷新 ctime，ctime 才是真正的“被认领时间”。
-# pending 非空时也必须回收（把 processing 的 msgs 合并到 pending 前面）：
-# 旧逻辑只在 pending 为空时回收，worker 卡死期间新消息落入 pending 后
-# 就永不回收，且新 worker 认领 mv pending->processing 会覆盖卡死批次，
-# 队列永久死锁（2026-12-28 实发）。合并而非 mv 覆盖，两批都不丢。
-NOW=$(date +%s)  # fix4 L-15: fresh sample — recovery math must not
-# use the start-of-round NOW after the version-check block above.
+# The lock holder can recover both batches using the same transaction
+# as the optional resident daemon. The worker claims via the client.
 STALE_PROC_MIN=${ILINK_STALE_PROC_MIN:-10}
 case "$STALE_PROC_MIN" in ''|*[!0-9]*) STALE_PROC_MIN=10 ;; esac
-pending_msgs=$(queue_count "$PENDING")
-if [ -f "$PROC" ] && [ -n "$(find "$PROC" -cmin +"$STALE_PROC_MIN" 2>/dev/null || true)" ]; then
-  # Fix4 H-08: recycle only while holding the driver lock. If the
-  # daemon holds it, it may be landing a fresh batch into pending
-  # right now; recycling here could race its landing and lose the
-  # recycled batch. flock -n on fd 8 succeeds when we already own
-  # the lock and fails when the daemon does.
-  # Fix4 M-21: a processing file touched within the last 60s is a
-  # live worker renewing its lease, not a dead one — do not recycle
-  # it. (touch refreshes ctime too, so ctime alone cannot tell a
-  # live-but-slow worker from a dead one.)
-  proc_mtime=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
-  if flock -n 8 && [ $((NOW - proc_mtime)) -ge 60 ]; then
-    recycled=0
-    if [ "${pending_msgs:-0}" -eq 0 ]; then
-      mv "$PROC" "$PENDING"
-      recycled=1
-    else
-      # 合并回收：processing 在前（时序）、pending 在后，按 message_id
-      # 去重（保留先出现的一份），原子写回 pending，成功才删 processing。
-      # 退出码：0 合并成功；2 processing 损坏（隔离保留现场后继续，
-      # 否则新 worker 认领时 mv 会直接覆盖掉它）；其它失败保留两文件
-      # 原样、本轮 silent，下轮重试——绝不在合并失败时 wake 认领。
-      merge_rc=0
-      python3 - "$PROC" "$PENDING" <<'PYEOF' || merge_rc=$?
-import json, os, sys
-proc_path, pend_path = sys.argv[1], sys.argv[2]
-def load(path):
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        raise ValueError("queue is not an object")
-    msgs = data.get("msgs") or []
-    if not isinstance(msgs, list):
-        raise ValueError("msgs is not a list")
-    return data, msgs
-try:
-    _, proc_msgs = load(proc_path)
-except Exception:
-    sys.exit(2)
-try:
-    pend, pend_msgs = load(pend_path)
-except Exception:
-    sys.exit(3)
-seen, merged = set(), []
-for msg in proc_msgs + pend_msgs:
-    mid = msg.get("message_id") if isinstance(msg, dict) else None
-    if mid is not None:
-        if mid in seen:
-            continue
-        seen.add(mid)
-    merged.append(msg)
-pend["msgs"] = merged
-tmp = "%s.merge.%d" % (pend_path, os.getpid())
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(pend, f, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, pend_path)
-except Exception:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    sys.exit(3)
-os.unlink(proc_path)
-PYEOF
-      if [ "$merge_rc" -eq 0 ]; then
-        recycled=1
-      elif [ "$merge_rc" -eq 2 ]; then
-        iso="$PROC.corrupt-$(date +%s)-$$"
-        if mv "$PROC" "$iso" 2>/dev/null; then
-          log_line "PROCESSING_CORRUPT: $PROC unparseable, quarantined as $iso"
-          log "PROCESSING_CORRUPT: quarantined $PROC as $iso"
-          if [ "$(astate pending_corrupt_since)" -eq 0 ]; then
-            aset pending_corrupt_since "$NOW"
-          fi
-        fi
-      else
-        log_line "STALE_MERGE_FAILED: rc=$merge_rc, keeping both queue files, retry next round"
-        log "stale processing merge failed rc=$merge_rc, retry next round"
-        silent "stale processing merge failed, retry next round"
-      fi
-    fi
-    if [ "$recycled" -eq 1 ]; then
-      log "recovered stale processing file to pending"
-      # 卡住计时：能被回收说明这一轮处理至少已卡了 10 分钟，起点回拨 600 秒
-      if [ "$(astate stuck_since)" -eq 0 ]; then
-        aset stuck_since $((NOW - 600))
-      fi
-    fi
-  else
-    log "stale processing file not recycled (driver lock held or touched recently)"
+if [ -f "$PROC" ] && flock -n 8; then
+  if python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" queue-recover "$((10#$STALE_PROC_MIN * 60))" >>"$POLLLOG" 2>&1; then
+    log "recovered stale processing file to pending"
   fi
+elif [ -f "$PROC" ]; then
+  log "stale processing file not recycled (driver lock held)"
 fi
 
 # Hybrid 模式崩溃恢复交接：daemon 持有驱动锁期间负责回收陈旧 processing，
@@ -746,8 +632,7 @@ elif [ "$(astate downlink_dead_since)" -gt 0 ]; then
 fi
 
 # 有未处理的消息（上一轮拉到、agent 还没吃完）：直接 wake，不再拉新的
-if [ -s "$PENDING" ]; then
-  cnt=$(queue_count "$PENDING")
+if [ -s "$PENDING" ] && cnt=$(queue_count "$PENDING") && [ -e "$PENDING" ]; then
   if [ "$cnt" -gt 0 ] 2>/dev/null; then
     log "pending $cnt messages waiting"
     # Leftover batches also light the typing indicator immediately (owner only)
@@ -962,8 +847,11 @@ else
         # the state dir after it), like ilink.py's _atomic_write —
         # a power cut mid-write used to lose the payload and force a
         # re-fetch of the whole batch.
-        printf '%s' "$commit_json" > "$ctmp" && sync "$ctmp" 2>/dev/null || true
-        mv "$ctmp" "$COMMIT_PENDING" && sync "$STATE_DIR" 2>/dev/null || true
+        if ! { printf '%s' "$commit_json" > "$ctmp" && sync "$ctmp" &&
+               mv "$ctmp" "$COMMIT_PENDING" && sync "$STATE_DIR"; }; then
+          log_line "COMMIT_STAGE_FAILED: cursor left unchanged"
+          return 0
+        fi
         if printf '%s' "$commit_json" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
           rm -f "$COMMIT_PENDING"
         else
@@ -978,9 +866,12 @@ else
         silent "dry-run: $cnt messages fetched, left uncommitted for live poll"
       else
         # 原子写入 pending（只写 msgs，保持队列文件既有格式）
-        tmp="$PENDING.tmp.$$"
-        printf '%s' "$out" | jq -c '{msgs}' > "$tmp"
-        mv "$tmp" "$PENDING"
+        if ! printf '%s' "$out" | jq -c '{msgs}' |
+            python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" queue-land; then
+          log_line "QUEUE_LAND_FAILED: cursor left unchanged"
+          silent "queue landing failed"
+          exit 0
+        fi
         log "received $cnt messages"
         # Light the "typing..." indicator the moment the batch lands (owner
         # only) instead of waiting for the worker agent to boot — the worker's

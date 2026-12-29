@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -24,7 +25,7 @@ os.environ["ILINK_HOOK_STATE_DIR"] = tempfile.mkdtemp(prefix="ilink-test-state-"
 import ilink  # noqa: E402
 
 CAPTURED = {"url": None, "upload_response": {"upload_param": "P"}}
-REAL_URL_OPEN = urllib.request.urlopen
+REAL_URL_OPEN = ilink._open_without_redirect
 
 
 class FakeResp:
@@ -52,14 +53,17 @@ def fake_api(*args, **kwargs):
 
 class UploadFullUrlTest(unittest.TestCase):
     def setUp(self):
+        policy = mock.patch.object(ilink, "_require_current_owner")
+        policy.start()
+        self.addCleanup(policy.stop)
         ilink.BRIDGE = DATA_DIR
         ilink.api = fake_api
-        urllib.request.urlopen = fake_urlopen
+        ilink._open_without_redirect = fake_urlopen
         CAPTURED["url"] = None
         CAPTURED["upload_response"] = {"upload_param": "P"}
 
     def tearDown(self):
-        urllib.request.urlopen = REAL_URL_OPEN
+        ilink._open_without_redirect = REAL_URL_OPEN
 
     def test_full_url_preferred(self):
         CAPTURED["upload_response"] = {
@@ -88,9 +92,13 @@ class UploadFullUrlTest(unittest.TestCase):
         # still used verbatim (structural validation only).
         CAPTURED["upload_response"] = {
             "upload_full_url": "https://upload.example.test/full?x=1"}
-        ilink._upload_media("u1", b"hello", 4, "tok")
-        self.assertEqual(CAPTURED["url"],
-                         "https://upload.example.test/full?x=1")
+        with mock.patch.dict(os.environ, {"ILINK_MEDIA_UPLOAD_HOSTS": ""}):
+            with self.assertRaises(RuntimeError):
+                ilink._upload_media("u1", b"hello", 4, "tok")
+        self.assertIsNone(CAPTURED["url"])
+        with mock.patch.dict(os.environ, {"ILINK_MEDIA_UPLOAD_HOSTS": "upload.example.test"}):
+            ilink._upload_media("u1", b"hello", 4, "tok")
+        self.assertEqual(CAPTURED["url"], "https://upload.example.test/full?x=1")
 
     def test_neither_raises(self):
         CAPTURED["upload_response"] = {}

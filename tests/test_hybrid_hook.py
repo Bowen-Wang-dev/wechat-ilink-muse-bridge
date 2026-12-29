@@ -29,6 +29,8 @@ import tempfile
 import time
 import unittest
 
+from queue_fixture import with_queue_client
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SCRIPT_SRC = os.path.join(ROOT, "examples", "muse-hook", "ilink-watch.sh")
 
@@ -47,6 +49,8 @@ if len(sys.argv) > 1 and sys.argv[1] == "poll":
 elif len(sys.argv) > 1 and sys.argv[1] in ("typing", "commit"):
     print("OK")
 """
+
+FAKE_ILINK = with_queue_client(FAKE_ILINK)
 
 EMPTY = json.dumps({"msgs": [], "commit": {"cursor": "B9", "ids": []}})
 ONE_MSG = json.dumps({"msgs": [{

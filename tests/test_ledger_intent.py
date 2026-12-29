@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -70,6 +71,9 @@ def _ledger():
 
 class IntentTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def test_concurrent_same_key_calls_api_once(self):
@@ -238,6 +242,9 @@ class LedgerWriteFailureTest(unittest.TestCase):
     any API call, and an unpersisted success marking is not SEND_OK."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def _audit_entries(self):
@@ -321,8 +328,11 @@ class LedgerWriteFailureTest(unittest.TestCase):
 
 class MediaCapTest(unittest.TestCase):
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
-        self.path = os.path.join(DATA_DIR, "pic.jpg")
+        self.path = os.path.join(ilink._outbox_dir(create=True), "pic.jpg")
         with open(self.path, "wb") as f:
             f.write(b"\xff\xd8\xff\xe0fake-jpeg")
 
@@ -332,29 +342,17 @@ class MediaCapTest(unittest.TestCase):
                 "cipher_size": 10, "md5": "m", "rawsize": 3}
 
     def test_oversize_refused_before_read_or_upload(self):
-        # A nonexistent path plus a huge reported size must hit the
-        # size refusal, not a read error: the size check precedes any
-        # read. A real small file with a huge reported size must also
-        # never reach the uploader.
-        uploads = mock.Mock(side_effect=self._fake_upload)
-        with mock.patch("os.path.getsize",
-                        return_value=ilink.MEDIA_MAX_BYTES + 1), \
-                mock.patch.object(ilink, "_upload_media", uploads):
-            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
-                             "/nonexistent/pic.jpg", 2)
-            self.assertEqual(code, 1)
-            self.assertIn("MEDIA_TOO_LARGE", out)
-            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
-                             self.path, 2)
-            self.assertEqual(code, 1)
-            self.assertIn("MEDIA_TOO_LARGE", out)
-        self.assertEqual(uploads.call_count, 0)
+        with mock.patch.object(ilink, "MEDIA_MAX_BYTES", 1), \
+                mock.patch.object(ilink, "_upload_media") as uploads:
+            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1", self.path, 2)
+        self.assertEqual(code, 1)
+        self.assertIn("MEDIA_TOO_LARGE", out)
+        uploads.assert_not_called()
 
     def test_at_cap_size_still_sends(self):
         # Exactly at the cap is allowed; only strictly over refuses.
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
-        with mock.patch("os.path.getsize",
-                        return_value=ilink.MEDIA_MAX_BYTES), \
+        with mock.patch.object(ilink, "MEDIA_MAX_BYTES", os.path.getsize(self.path)), \
                 mock.patch.object(ilink, "_upload_media",
                                   side_effect=self._fake_upload), \
                 mock.patch.object(ilink, "api", api):
@@ -376,6 +374,9 @@ class LedgerFailClosedTest(unittest.TestCase):
     successes and let a retry resend under a fresh client_id)."""
 
     def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
         _pin_paths(self)
 
     def _audit_entries(self):

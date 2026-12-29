@@ -25,6 +25,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+from queue_fixture import with_queue_client
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -543,6 +545,8 @@ elif len(sys.argv) > 1 and sys.argv[1] == "fetch-media":
     sys.exit(0)
 """
 
+FAKE_ILINK = with_queue_client(FAKE_ILINK)
+
 EMPTY = json.dumps({"msgs": [], "commit": {"cursor": "B9", "ids": []}})
 
 
@@ -672,7 +676,7 @@ class Fix4HookShellTest(unittest.TestCase):
         with open(proc, "w") as f:
             json.dump({"msgs": [{"message_id": 1}]}, f)
         # Fresh mtime: touched just now (live worker renewing lease).
-        env = {"PATH": bindir + ":/usr/bin:/bin"}
+        env = {"PATH": bindir + os.pathsep + os.environ["PATH"]}
         calls = self.run_hook(EMPTY, extra_env=env)
         self.assertTrue(os.path.exists(proc))
         self.assertFalse(os.path.exists(
@@ -798,7 +802,8 @@ class Fix4KeeperShellTest(unittest.TestCase):
             "ILINK_BRIDGE_DIR": self.bridge,
             "ILINK_DAEMON_UNIT_PATH": os.path.join(self.dir, "unit.service"),
             "ILINK_DAEMON_UNIT_SRC": os.path.join(self.dir, "src.service"),
-            "PATH": self.bindir + ":/usr/bin:/bin",
+            "ILINK_ENABLE_UNIT_RESTORE": "1",
+            "PATH": self.bindir + os.pathsep + os.environ["PATH"],
         })
         if extra_env:
             env.update(extra_env)

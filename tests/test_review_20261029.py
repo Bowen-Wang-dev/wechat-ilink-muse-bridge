@@ -50,6 +50,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as _patch
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -133,7 +134,7 @@ class PollReviewTest(Review29Test):
             mock.patch.object(ilink, "load_session",
                               return_value={"bot_token": "tok", "cursor": ""}),
             mock.patch.object(ilink, "api", return_value=payload),
-            mock.patch.object(ilink, "load_owner_ids", return_value=set(owners)),
+            mock.patch.object(ilink, "_load_owner_config", return_value={"owner_ids": list(owners), "epochs": {}}),
             mock.patch.object(ilink, "load_contacts", return_value=contacts),
             mock.patch.object(ilink, "save_contacts", side_effect=fake_save),
             mock.patch.object(ilink, "download_media_item", return_value=None),
@@ -257,6 +258,12 @@ class BindLockTest(Review29Test):
 
 
 class KeyedProactiveConcurrencyTest(Review29Test):
+
+    def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
+
     def test_same_key_concurrent_sends_once(self):
         sends = []
 
@@ -295,6 +302,12 @@ class KeyedProactiveConcurrencyTest(Review29Test):
 
 
 class VersionNotifyConcurrencyTest(Review29Test):
+
+    def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
+
     def test_concurrent_runs_send_each_owner_once(self):
         with open(ilink.VERSION_NOTIFY_FILE, "w") as f:
             json.dump({"subscribed": ["owner-1"], "notified": {}}, f)
@@ -558,6 +571,12 @@ class DaemonBackoffTest(Review29Test):
 
 
 class TypingNoTicketTest(Review29Test):
+
+    def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
+
     def test_forced_refresh_without_ticket_reports_no_ticket(self):
         tickets = []
 
@@ -617,6 +636,12 @@ class CommitValidationTest(Review29Test):
 
 
 class SendContextTokenTest(Review29Test):
+
+    def setUp(self):
+        owner_check = _patch.object(ilink, "_owner_allowed", return_value=True)
+        owner_check.start()
+        self.addCleanup(owner_check.stop)
+
     def _send(self, ctx):
         bodies = []
         with mock.patch.object(ilink, "load_session",

@@ -97,7 +97,7 @@ kset_s() { # kset_s <file> <key> <string-value>
 }
 
 # --- (a) systemd unit 守门 -------------------------------------------------
-if [ ! -f "$STATE_DIR/ilink-daemon-off" ]; then
+if [ "${ILINK_ENABLE_UNIT_RESTORE:-0}" = 1 ] && [ ! -f "$STATE_DIR/ilink-daemon-off" ]; then
   if command -v systemctl >/dev/null 2>&1; then
     if [ ! -f "$UNIT" ]; then
       if [ -f "$SRC" ]; then

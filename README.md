@@ -28,26 +28,7 @@
 
 ## 在 Muse 里快速部署
 
-把这句话发给你的 Muse：
-
-```
-帮我用 wechat-ilink-muse-bridge 把微信接入你：https://github.com/gfydfhcf/wechat-ilink-muse-bridge
-```
-
-它会按仓库根目录的 [`AGENTS.md`](AGENTS.md) 自己完成部署，你只需要
-在扫码那一步拿出微信扫一下。
-
-登录后它还会请你在 **10 分钟内给机器人发第一条消息**完成主人绑定：
-第一个发信的账号即成为 Owner，并会收到四条欢迎消息（含一条订阅更新提醒的提问）；超时没发，
-它会再次提醒你并重开绑定窗口。
-
-部署完成后还有一个日常流程值得知道：**添加新发信人**。名单外的人
-（比如你自己的另一个微信号）给机器人发消息时不会被理会，但其 ID
-会记进 `data/unknown_senders.json`（待批名单）。想放行时，直接在
-Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把待批 ID
-连同出现次数列给你确认，再写入 `owner.json`，下一轮轮询即生效。
-批准只能从主聊天发起——微信对话里说得再好听也不算数，这是防陌生人
-把自己"聊进"白名单的锁。
+首版 Muse 部署采用 Hook-only。扫码后在微信发送短时配对码，由用户在 Muse 主聊天确认候选账号。生产安装、权限、主动推送和卸载以 [部署契约](AGENTS.md) 为准，需获得 Muse 平台许可。下列功能说明中有关先到者绑定、自动更新、Hybrid 和示例 daemon 的文字记录的是上游设计与可选路径。
 
 ## 特性
 
@@ -228,10 +209,9 @@ pip install -r requirements.txt
 python3 ilink.py qrcode
 python3 ilink.py login <qrcode-id>     # 登录态存入 data/session.json
 
-# 2. 绑定主人（必需）：开启 10 分钟绑定窗口，然后给机器人发一条任意消息。
-#    第一个发信的账号即成为 Owner，机器人会连发四条欢迎消息确认绑定（含一条订阅更新提醒的提问）；
-#    超时没人发消息会输出 BIND_TIMEOUT，再次运行本命令重开窗口即可。
+# 2. 在微信发送 bind 输出的配对码，在主聊天确认候选后提交 claim。
 python3 ilink.py bind
+python3 ilink.py bind-confirm <claim-id>
 
 # 3. 起长轮询（--echo 是演示 handler，收到什么回什么）
 python3 daemon.py --echo
@@ -256,14 +236,16 @@ Muse 的运行环境里通常也没有 Docker。）登录态和媒体存在 `./d
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # 扫码登录一次
 docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # 10 分钟内发条消息绑定主人
+docker compose run --rm bot python3 ilink.py bind
+docker compose run --rm bot python3 ilink.py bind-confirm <claim-id>
 docker compose up -d                                        # 默认 --echo 模式
 ```
 
 单条命令速查：
 
 ```bash
-python3 ilink.py bind                                   # 绑定主人（10 分钟窗口，首个发信人成为 Owner）
+python3 ilink.py bind                                   # print a short-lived pairing code
+python3 ilink.py bind-confirm <claim-id>                # confirm from the trusted operator session
 python3 ilink.py poll                                   # 拉一轮新消息（JSON）
 python3 ilink.py send <user_id> <context_token> -       # 发回复（正文走 stdin）
 python3 ilink.py proactive <user_id> -                  # 主动推送（正文走 stdin）
@@ -285,7 +267,7 @@ python3 ilink.py stats                                 # 本地快照（不调�
 python3 ilink.py preflight                             # 登录前环境预检
 python3 ilink.py rotate-chatlog                        # 往月对话记录归档
 python3 ilink.py prune-media [--dry-run]               # 媒体保留清理（默认 30 天 + 500MB）
-python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
+python3 ilink.py smoke-test                             # readiness probe, sending opt-in
 ```
 
 数据目录默认 `./data/`，可用环境变量 `ILINK_DATA_DIR` 覆盖。数据目录
@@ -313,10 +295,6 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   `send-voice` / `proactive-voice` 已禁用：通道会静默丢弃语音、
   API 却返回成功，继续开放等于假成功；官方一旦支持再恢复这两个
   命令。在此之前想让机器人“出声”，可把音频当文件或视频发送。
-- **send/proactive 不校验收件人** — 本地 CLI 调用者即被信任主体（须
-  持有本机 shell 与 `session.json`），`send` / `proactive`（含媒体版）
-  命令本身不对收件人做 owner 白名单校验；不要把这些命令暴露给非本地
-  调用方，再假设存在收件人鉴权。
 - **工具调用进度消息发不出去（接口有、通道不用）**：iLink 协议里
   确实定义了这东西——消息类型 11（`tool_call_start_item`）和 12
   （`tool_call_result_item`），腾讯官方插件也会在模型每次调工具时
@@ -384,17 +362,7 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 
 ## 安全说明
 
-`data/session.json` 是**登录凭证**，等同于密码：只留在本地，已写进
-`.gitignore`，**永远不要提交、不要分享**。聊天记录、联系人缓存同理。
-
-**主人白名单（代码层强制）**：`data/owner.json` 的 `owner_ids` 是唯一
-能唤醒机器人的发信人名单（`owner_id` 是主号）。注意：单桥一次只能
-连一个微信号，`owner_ids` 里填多个号也不会让第二号上线——第二号
-扫码会把第一号顶掉；多号请各跑独立实例。名单外的消息在 poll 阶段就被丢弃：不入队、不唤醒、不写
-联系人缓存、媒体不下载；发信人的 ID 只会记进
-`data/unknown_senders.json` 待你人工确认添加。没配 `owner.json` 时
-**默认拒绝所有人**，先按快速开始第 2 步用 `bind` 完成绑定。绑定窗口
-只在部署时当场开启、限时 10 分钟——不要无人值守地开着窗口等人来。
+登录凭据、二维码、队列、联系人缓存和媒体均应留在 Git 仓库之外。配对需要一次性配对码和主聊天确认。入站、队列认领和出站检查当前 Owner，主聊天可撤销身份和已批准的主动推送。文件发送仅可读取私有 outbox 内的普通文件。权限模型与上线前核验详见 [部署契约](AGENTS.md)。
 
 ## 致谢与参考
 
